@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: Apache-2.0
+module(
+    name = "userims",
+    version = "1.0.0",
+)
+
+bazel_dep(name = "platforms", version = "1.0.0")
+bazel_dep(name = "rules_cc", version = "0.2.17")
+bazel_dep(name = "rules_android_ndk", version = "0.1.5")
+bazel_dep(name = "mbedtls", version = "3.6.8")
+bazel_dep(name = "nlohmann_json", version = "3.12.0.bcr.2")
+
+android_ndk_repository_extension = use_extension(
+    "@rules_android_ndk//:extension.bzl",
+    "android_ndk_repository_extension",
+)
+android_ndk_repository_extension.configure(api_level = 29)
+use_repo(android_ndk_repository_extension, "androidndk")
+
+register_toolchains("@androidndk//:all")
+
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
+http_archive(
+    name = "lwip",
+    build_file = "//third_party:lwip.BUILD",
+    sha256 = "ce0b7461c0ad9602c376f0bf07c5eb7253b48c7bf66f011c6bf3e2a96731c539",
+    strip_prefix = "lwip-STABLE-2_2_1_RELEASE",
+    urls = ["https://github.com/lwip-tcpip/lwip/archive/refs/tags/STABLE-2_2_1_RELEASE.tar.gz"],
+)
+
+http_archive(
+    name = "hostap",
+    build_file = "//third_party:hostap.BUILD",
+    sha256 = "912ea06f74e30a8e36fbb68064d6cdff218d8d591db0fc5d75dee6c81ac7fc0a",
+    strip_prefix = "wpa_supplicant-2.11",
+    urls = ["https://w1.fi/releases/wpa_supplicant-2.11.tar.gz"],
+)
+
+http_archive(
+    name = "re",
+    build_file = "//third_party:re.BUILD",
+    sha256 = "2094822477e4b68bf03089fe29b43b5160103ba846847004df25f9e3d65fabb6",
+    strip_prefix = "re-4.9.0",
+    urls = ["https://github.com/baresip/re/archive/refs/tags/v4.9.0.tar.gz"],
+)

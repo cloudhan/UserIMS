@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+common --enable_bzlmod
+common --repo_env=ANDROID_NDK_HOME=/opt/android-ndk
+
+build --cxxopt=-std=c++20
+build --conlyopt=-std=gnu11
+build --action_env=ANDROID_NDK_HOME=/opt/android-ndk
+
+build:asan --copt=-fsanitize=address,undefined
+build:asan --copt=-fno-omit-frame-pointer
+build:asan --linkopt=-fsanitize=address,undefined
+
+build:android_arm64 --platforms=//platforms:android_arm64
+build:android_arm64 --compilation_mode=opt

@@ -1,0 +1,38 @@
+# ---- Binaries / build outputs ----
+/build/
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# ---- Android / Magisk build artifacts & local keystore ----
+android-ims/build/
+android-ims/*.apk
+android-ims/*.apk.idsig
+android-ims/debug.keystore
+magisk-module/build_stage/
+magisk-module/*.zip
+
+# ---- Local config / secrets ----
+.build.local
+/local-notes/
+*.local.md
+.env
+.env.*
+
+# ---- Python / Editor / OS junk ----
+__pycache__/
+*.pyc
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# ---- Native C/C++ engine builds & Bazel symlinks ----
+/bazel-*
+native/build/
+native/build-*/
+native/.deps-cache/
+native/compile_commands.json

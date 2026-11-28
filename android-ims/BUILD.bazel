@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0
+load("//build_defs:android_packaging.bzl", "userims_apk")
+
+userims_apk(
+    name = "UserIms",
+    app_srcs = glob(["src/**/*.java"]),
+    manifest = "AndroidManifest.xml",
+    native_so = "//native:libuims.so",
+    out = "UserIms.apk",
+    stub_srcs = glob(["stubs/**/*.java"]),
+    visibility = ["//visibility:public"],
+)

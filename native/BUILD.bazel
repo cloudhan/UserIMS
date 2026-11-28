@@ -1,0 +1,128 @@
+# SPDX-License-Identifier: Apache-2.0
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library")
+
+cc_library(
+    name = "lwip_cfg",
+    hdrs = [
+        "third_party_cfg/lwip/arch/cc.h",
+        "third_party_cfg/lwip/lwipopts.h",
+    ],
+    includes = ["third_party_cfg/lwip"],
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "uims_lwip",
+    srcs = ["src/net/lwip_port.c"],
+    copts = [
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-Wno-sign-compare",
+    ],
+    deps = [
+        ":lwip_cfg",
+        "@lwip//:lwip",
+    ],
+)
+
+cc_library(
+    name = "uims_hostap_aka",
+    srcs = ["src/eap/hostap_shim.c"],
+    hdrs = ["src/eap/hostap_shim.h"],
+    copts = [
+        "-UANDROID",
+        "-Wall",
+        "-Wno-unused-parameter",
+        "-Wno-sign-compare",
+        "-Wno-unused-function",
+        "-Wno-deprecated-declarations",
+    ],
+    includes = ["src/eap"],
+    deps = [
+        "@hostap//:hostap_eap_aka",
+        "@mbedtls//:mbedtls",
+    ],
+)
+
+cc_library(
+    name = "uims_core",
+    srcs = [
+        "src/core/carrier_profile.cpp",
+        "src/core/crypto.cpp",
+        "src/eap/eap_aka_peer.cpp",
+        "src/engine/engine.cpp",
+        "src/ike/crypto_ike.cpp",
+        "src/ike/dh.cpp",
+        "src/ike/esp.cpp",
+        "src/ike/initiator.cpp",
+        "src/ike/wire.cpp",
+        "src/ims/call_session.cpp",
+        "src/ims/ims_client.cpp",
+        "src/ims/libre_bridge.cpp",
+        "src/ims/rtp_media.cpp",
+        "src/ims/security.cpp",
+        "src/ims/sms_session.cpp",
+        "src/ims/transport_esp.cpp",
+        "src/net/epdg_resolver.cpp",
+        "src/net/lwip_stack.cpp",
+        "src/net/socks5_udp.cpp",
+        "src/net/tunnel_session.cpp",
+    ],
+    hdrs = glob(["include/**/*.h"]),
+    copts = [
+        "-Wall",
+        "-Wextra",
+        "-Wpedantic",
+        "-Wno-unused-parameter",
+    ],
+    includes = ["include"],
+    linkopts = select({
+        "@platforms//os:android": ["-llog"],
+        "//conditions:default": ["-lpthread"],
+    }),
+    visibility = ["//visibility:public"],
+    deps = [
+        ":uims_hostap_aka",
+        ":uims_lwip",
+        "@mbedtls//:mbedtls",
+        "@nlohmann_json//:json",
+        "@re//:re",
+    ],
+)
+
+cc_binary(
+    name = "libuims.so",
+    srcs = ["src/jni/jni_bridge.cpp"],
+    copts = [
+        "-Wall",
+        "-Wextra",
+        "-Wpedantic",
+        "-Wno-unused-parameter",
+    ],
+    linkopts = select({
+        "@platforms//os:android": [
+            "-Wl,-z,max-page-size=16384",
+            "-llog",
+        ],
+        "//conditions:default": [],
+    }),
+    linkshared = True,
+    visibility = ["//visibility:public"],
+    deps = [
+        ":uims_core",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_binary(
+    name = "uims_ike_interop_probe",
+    srcs = ["tools/ike_interop_probe.cpp"],
+    copts = [
+        "-Wall",
+        "-Wextra",
+        "-Wpedantic",
+        "-Wno-unused-parameter",
+    ],
+    deps = [":uims_core"],
+)

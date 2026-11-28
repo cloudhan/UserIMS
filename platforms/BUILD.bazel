@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+platform(
+    name = "android_arm64",
+    constraint_values = [
+        "@platforms//os:android",
+        "@platforms//cpu:arm64",
+    ],
+    visibility = ["//visibility:public"],
+)

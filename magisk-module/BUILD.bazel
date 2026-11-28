@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0
+load("//build_defs:android_packaging.bzl", "magisk_module_zip")
+
+magisk_module_zip(
+    name = "userims_magisk",
+    apk = "//android-ims:UserIms.apk",
+    customize_sh = "customize.sh",
+    module_prop = "module.prop",
+    out = "userims-magisk.zip",
+    privapp_permissions_xml = "system/system_ext/etc/permissions/privapp-permissions-userims.xml",
+    service_sh = "service.sh",
+    sysconfig_xml = "system/system_ext/etc/sysconfig/userims-sysconfig.xml",
+    update_binary = "META-INF/com/google/android/update-binary",
+    updater_script = "META-INF/com/google/android/updater-script",
+    visibility = ["//visibility:public"],
+)

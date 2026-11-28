@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: Apache-2.0
+load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
+
+cc_library(
+    name = "test_util",
+    hdrs = ["test_util.h"],
+)
+
+[
+    cc_test(
+        name = name,
+        size = "small",
+        srcs = [name + ".cpp"],
+        copts = [
+            "-Wall",
+            "-Wextra",
+            "-Wpedantic",
+            "-Wno-unused-parameter",
+        ],
+        deps = [
+            ":test_util",
+            "//native:uims_core",
+            "@nlohmann_json//:json",
+        ],
+    )
+    for name in [
+        "test_carrier_profile",
+        "test_crypto",
+        "test_eap_aka",
+        "test_lwip_netstack",
+        "test_libre_bridge",
+        "test_engine_core",
+        "test_ike_dh",
+        "test_ike_wire_crypto",
+        "test_esp_tunnel",
+        "test_ike_e2e_tunnel",
+        "test_net_transport",
+        "test_ims_security",
+        "test_ims_register_e2e",
+        "test_ims_sms_call",
+    ]
+]

@@ -1014,17 +1014,25 @@ void Engine::RunOneSession(bool* out_had_registration, std::string* out_error) {
         st.tunnel = tun_ip;
     });
 
+    auto now_ms_fn = []() -> int64_t {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    };
+
     LwipNetstack netstack;
     ims::TransportEspTable transport_esp;
     net::TunnelSession tunnel;
     std::atomic<bool> ike_peer_deleted{false};
-    auto last_rx_tp = std::chrono::steady_clock::now();
-    bool dpd_in_flight = false;
-    int missed_dpd_count = 0;
+    ike::DpdKeepaliveTracker keepalive(now_ms_fn());
 
     auto send_outer = [&](std::span<const uint8_t> dgram) -> bool {
         std::string send_err;
-        return active_tx->Send(dgram, &send_err);
+        if (active_tx->Send(dgram, &send_err)) {
+            keepalive.OnOutboundPacket(now_ms_fn());
+            return true;
+        }
+        return false;
     };
 
     auto on_ike_control = [&](std::span<const uint8_t> ike_dgram) {
@@ -1035,7 +1043,9 @@ void Engine::RunOneSession(bool* out_had_registration, std::string* out_error) {
                 neg_res, ike_dgram, &reply, &is_delete, &ctrl_err)) {
             if (!reply.empty()) {
                 std::string send_err;
-                (void)active_tx->Send(reply, &send_err);
+                if (active_tx->Send(reply, &send_err)) {
+                    keepalive.OnOutboundPacket(now_ms_fn());
+                }
             }
             if (is_delete) {
                 ike_peer_deleted.store(true);
@@ -1106,11 +1116,11 @@ void Engine::RunOneSession(bool* out_had_registration, std::string* out_error) {
         std::vector<uint8_t> dgram;
         std::string recv_err;
         if (active_tx->Recv(&dgram, slice, &recv_err) && !dgram.empty()) {
-            last_rx_tp = std::chrono::steady_clock::now();
-            dpd_in_flight = false;
-            missed_dpd_count = 0;
             std::string tun_err;
-            (void)tunnel.OnOuterDatagram(dgram, &tun_err);
+            const bool valid = tunnel.OnOuterDatagram(dgram, &tun_err);
+            if (valid && !(dgram.size() == 1 && dgram[0] == 0xFF)) {
+                keepalive.OnValidPeerPacket(now_ms_fn());
+            }
         }
         netstack.PollTimers();
     };
@@ -1307,10 +1317,6 @@ void Engine::RunOneSession(bool* out_had_registration, std::string* out_error) {
     const auto refresh_interval =
         std::chrono::seconds(std::max<uint32_t>(60U, granted_ttl / 2U));
     auto next_refresh_tp = std::chrono::steady_clock::now() + refresh_interval;
-    static constexpr auto kDpdInterval = std::chrono::seconds(45);
-    static constexpr auto kDpdRetryInterval = std::chrono::seconds(10);
-    static constexpr int kMaxMissedDpd = 3;
-    auto last_dpd_tx_tp = std::chrono::steady_clock::now();
 
     while (!aborted() && !ike_peer_deleted.load()) {
         DrainCommands(session.get());
@@ -1320,29 +1326,17 @@ void Engine::RunOneSession(bool* out_had_registration, std::string* out_error) {
         DrainCommands(session.get());
 
         const auto now = std::chrono::steady_clock::now();
-        if (now - last_rx_tp >= kDpdInterval) {
-            auto send_dpd = [&]() {
-                std::vector<uint8_t> dpd;
-                std::string dpd_err;
-                const uint32_t mid = neg_res.next_message_id++;
-                if (ike::IkeInitiator::BuildDpdRequest(neg_res, mid, &dpd, &dpd_err)) {
-                    (void)active_tx->Send(dpd, &dpd_err);
-                    last_dpd_tx_tp = now;
-                }
-            };
-            if (!dpd_in_flight) {
-                dpd_in_flight = true;
-                missed_dpd_count = 0;
-                send_dpd();
-            } else if (now - last_dpd_tx_tp >= kDpdRetryInterval) {
-                ++missed_dpd_count;
-                if (missed_dpd_count >= kMaxMissedDpd) {
-                    LogWarn("IKEv2 DPD timed out; reconnecting");
-                    *out_error = "IKEv2 DPD timeout";
-                    break;
-                }
-                send_dpd();
-            }
+        const int64_t now_ms = now_ms_fn();
+        std::vector<uint8_t> ka_pkt;
+        std::string ka_err;
+        const auto ka_action = keepalive.Tick(now_ms, &neg_res, &ka_pkt, &ka_err);
+        if (ka_action == ike::KeepaliveAction::kSendNatKeepalive ||
+            ka_action == ike::KeepaliveAction::kSendDpd) {
+            (void)active_tx->Send(ka_pkt, &ka_err);
+        } else if (ka_action == ike::KeepaliveAction::kDpdTimeout) {
+            LogWarn("IKEv2 DPD timed out; reconnecting");
+            *out_error = "IKEv2 DPD timeout";
+            break;
         }
         if (now >= next_refresh_tp) {
             ims::ImsRegisterResult refresh_res;

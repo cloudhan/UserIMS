@@ -76,6 +76,9 @@ bool TunnelSession::OnOuterDatagram(std::span<const uint8_t> datagram, std::stri
         if (out_error) *out_error = "TunnelSession not active";
         return false;
     }
+    if (datagram.size() == 1 && datagram[0] == 0xFF) {
+        return true;
+    }
     if (ike::IsNonEspIkePacket(datagram)) {
         if (on_ike_control_) {
             on_ike_control_(datagram);

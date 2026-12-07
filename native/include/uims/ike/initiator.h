@@ -91,4 +91,43 @@ private:
     IkeConfig cfg_;
 };
 
+struct DpdKeepaliveConfig {
+    int64_t nat_keepalive_interval_ms = 20000;
+    int64_t dpd_interval_ms = 45000;
+    int64_t dpd_retry_interval_ms = 10000;
+    int max_missed_dpd = 3;
+};
+
+enum class KeepaliveAction {
+    kNone,
+    kSendNatKeepalive,
+    kSendDpd,
+    kDpdTimeout,
+};
+
+class DpdKeepaliveTracker {
+public:
+    explicit DpdKeepaliveTracker(int64_t now_ms, DpdKeepaliveConfig cfg = {});
+
+    void OnValidPeerPacket(int64_t now_ms);
+    void OnOutboundPacket(int64_t now_ms);
+
+    KeepaliveAction Tick(int64_t now_ms,
+                         TunnelNegotiationResult* session,
+                         std::vector<uint8_t>* out_packet,
+                         std::string* out_error);
+
+    bool dpd_in_flight() const { return dpd_in_flight_; }
+    int missed_dpd_count() const { return missed_dpd_count_; }
+
+private:
+    DpdKeepaliveConfig cfg_{};
+    int64_t last_rx_ms_ = 0;
+    int64_t last_tx_ms_ = 0;
+    int64_t last_dpd_tx_ms_ = 0;
+    bool dpd_in_flight_ = false;
+    int missed_dpd_count_ = 0;
+    std::vector<uint8_t> dpd_packet_;
+};
+
 }  // namespace uims::ike

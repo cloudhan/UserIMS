@@ -517,6 +517,51 @@ int main() {
     UIMS_CHECK(mock.Send(del_dgram, &err));
     UIMS_CHECK(mock.saw_delete);
 
+    // 4. Inbound 1-byte NAT-T keepalive & DpdKeepaliveTracker retransmission
+    UIMS_CHECK(session.OnOuterDatagram(std::array<uint8_t, 1>{0xFF}, &err));
+
+    {
+        uims::ike::DpdKeepaliveTracker tracker(0);
+        std::vector<uint8_t> pkt;
+        UIMS_CHECK(tracker.Tick(19000, &negotiated, &pkt, &err) ==
+                   uims::ike::KeepaliveAction::kNone);
+        UIMS_CHECK(tracker.Tick(20000, &negotiated, &pkt, &err) ==
+                   uims::ike::KeepaliveAction::kSendNatKeepalive);
+        UIMS_CHECK(pkt.size() == 1 && pkt[0] == 0xFF);
+
+        const uint32_t mid_before = negotiated.next_message_id;
+        UIMS_CHECK(tracker.Tick(45000, &negotiated, &pkt, &err) ==
+                   uims::ike::KeepaliveAction::kSendDpd);
+        UIMS_CHECK(negotiated.next_message_id == mid_before + 1);
+        const std::vector<uint8_t> pkt1 = pkt;
+
+        // Retransmits must reuse the exact same Message ID / bytes without advancing next_message_id.
+        UIMS_CHECK(tracker.Tick(55000, &negotiated, &pkt, &err) ==
+                   uims::ike::KeepaliveAction::kSendDpd);
+        UIMS_CHECK(pkt == pkt1);
+        UIMS_CHECK(negotiated.next_message_id == mid_before + 1);
+
+        UIMS_CHECK(tracker.Tick(65000, &negotiated, &pkt, &err) ==
+                   uims::ike::KeepaliveAction::kSendDpd);
+        UIMS_CHECK(pkt == pkt1);
+        UIMS_CHECK(negotiated.next_message_id == mid_before + 1);
+
+        // Peer reply resets DPD state; next DPD uses a fresh Message ID.
+        tracker.OnValidPeerPacket(66000);
+        UIMS_CHECK(!tracker.dpd_in_flight());
+        UIMS_CHECK(tracker.Tick(111000, &negotiated, &pkt, &err) ==
+                   uims::ike::KeepaliveAction::kSendDpd);
+        UIMS_CHECK(pkt != pkt1);
+        UIMS_CHECK(negotiated.next_message_id == mid_before + 2);
+
+        UIMS_CHECK(tracker.Tick(121000, &negotiated, &pkt, &err) ==
+                   uims::ike::KeepaliveAction::kSendDpd);
+        UIMS_CHECK(tracker.Tick(131000, &negotiated, &pkt, &err) ==
+                   uims::ike::KeepaliveAction::kSendDpd);
+        UIMS_CHECK(tracker.Tick(141000, &negotiated, &pkt, &err) ==
+                   uims::ike::KeepaliveAction::kDpdTimeout);
+    }
+
     netstack.CloseUdp(sock);
     session.Stop();
 

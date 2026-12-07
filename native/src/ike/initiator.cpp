@@ -683,4 +683,74 @@ bool IkeInitiator::HandleInformational(const TunnelNegotiationResult& session,
     return true;
 }
 
+DpdKeepaliveTracker::DpdKeepaliveTracker(int64_t now_ms, DpdKeepaliveConfig cfg)
+    : cfg_(cfg),
+      last_rx_ms_(now_ms),
+      last_tx_ms_(now_ms),
+      last_dpd_tx_ms_(now_ms) {}
+
+void DpdKeepaliveTracker::OnValidPeerPacket(int64_t now_ms) {
+    last_rx_ms_ = now_ms;
+    dpd_in_flight_ = false;
+    missed_dpd_count_ = 0;
+    dpd_packet_.clear();
+}
+
+void DpdKeepaliveTracker::OnOutboundPacket(int64_t now_ms) {
+    last_tx_ms_ = now_ms;
+}
+
+KeepaliveAction DpdKeepaliveTracker::Tick(int64_t now_ms,
+                                          TunnelNegotiationResult* session,
+                                          std::vector<uint8_t>* out_packet,
+                                          std::string* out_error) {
+    if (out_packet) {
+        out_packet->clear();
+    }
+    if (now_ms - last_rx_ms_ >= cfg_.dpd_interval_ms) {
+        if (!dpd_in_flight_) {
+            if (!session) {
+                return KeepaliveAction::kNone;
+            }
+            const uint32_t mid = session->next_message_id;
+            std::vector<uint8_t> pkt;
+            if (!IkeInitiator::BuildDpdRequest(*session, mid, &pkt, out_error)) {
+                return KeepaliveAction::kNone;
+            }
+            session->next_message_id = mid + 1U;
+            dpd_packet_ = std::move(pkt);
+            dpd_in_flight_ = true;
+            missed_dpd_count_ = 0;
+            last_dpd_tx_ms_ = now_ms;
+            last_tx_ms_ = now_ms;
+            if (out_packet) {
+                *out_packet = dpd_packet_;
+            }
+            return KeepaliveAction::kSendDpd;
+        }
+        if (now_ms - last_dpd_tx_ms_ >= cfg_.dpd_retry_interval_ms) {
+            ++missed_dpd_count_;
+            if (missed_dpd_count_ >= cfg_.max_missed_dpd) {
+                return KeepaliveAction::kDpdTimeout;
+            }
+            last_dpd_tx_ms_ = now_ms;
+            last_tx_ms_ = now_ms;
+            if (out_packet) {
+                *out_packet = dpd_packet_;
+            }
+            return KeepaliveAction::kSendDpd;
+        }
+        return KeepaliveAction::kNone;
+    }
+    if (now_ms - last_tx_ms_ >= cfg_.nat_keepalive_interval_ms &&
+        now_ms - last_rx_ms_ >= cfg_.nat_keepalive_interval_ms) {
+        last_tx_ms_ = now_ms;
+        if (out_packet) {
+            *out_packet = {0xFF};
+        }
+        return KeepaliveAction::kSendNatKeepalive;
+    }
+    return KeepaliveAction::kNone;
+}
+
 }  // namespace uims::ike

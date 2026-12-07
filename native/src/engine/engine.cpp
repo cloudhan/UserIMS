@@ -14,6 +14,8 @@
 #include <arpa/inet.h>
 #include <nlohmann/json.hpp>
 
+#include <time.h>
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -1015,6 +1017,13 @@ void Engine::RunOneSession(bool* out_had_registration, std::string* out_error) {
     });
 
     auto now_ms_fn = []() -> int64_t {
+#ifdef CLOCK_BOOTTIME
+        struct timespec ts{};
+        if (::clock_gettime(CLOCK_BOOTTIME, &ts) == 0) {
+            return static_cast<int64_t>(ts.tv_sec) * 1000LL +
+                   static_cast<int64_t>(ts.tv_nsec) / 1000000LL;
+        }
+#endif
         return std::chrono::duration_cast<std::chrono::milliseconds>(
                    std::chrono::steady_clock::now().time_since_epoch())
             .count();
@@ -1314,9 +1323,9 @@ void Engine::RunOneSession(bool* out_had_registration, std::string* out_error) {
 
     // 7. Steady-state supervisor pump loop (DPD + IMS re-REGISTER + commands).
     const uint32_t granted_ttl = reg_res.granted_expires > 0 ? reg_res.granted_expires : 3600U;
-    const auto refresh_interval =
-        std::chrono::seconds(std::max<uint32_t>(60U, granted_ttl / 2U));
-    auto next_refresh_tp = std::chrono::steady_clock::now() + refresh_interval;
+    const int64_t refresh_interval_ms =
+        static_cast<int64_t>(std::max<uint32_t>(60U, granted_ttl / 2U)) * 1000LL;
+    int64_t next_refresh_ms = now_ms_fn() + refresh_interval_ms;
 
     while (!aborted() && !ike_peer_deleted.load()) {
         DrainCommands(session.get());
@@ -1325,7 +1334,6 @@ void Engine::RunOneSession(bool* out_had_registration, std::string* out_error) {
         session->sms_session->FlushPendingReports();
         DrainCommands(session.get());
 
-        const auto now = std::chrono::steady_clock::now();
         const int64_t now_ms = now_ms_fn();
         std::vector<uint8_t> ka_pkt;
         std::string ka_err;
@@ -1338,7 +1346,7 @@ void Engine::RunOneSession(bool* out_had_registration, std::string* out_error) {
             *out_error = "IKEv2 DPD timeout";
             break;
         }
-        if (now >= next_refresh_tp) {
+        if (now_ms >= next_refresh_ms) {
             ims::ImsRegisterResult refresh_res;
             std::string ref_err;
             if (!ims_client->RefreshRegister(&refresh_res, &ref_err)) {
@@ -1347,8 +1355,8 @@ void Engine::RunOneSession(bool* out_had_registration, std::string* out_error) {
             }
             const uint32_t ttl =
                 refresh_res.granted_expires > 0 ? refresh_res.granted_expires : granted_ttl;
-            next_refresh_tp = std::chrono::steady_clock::now() +
-                              std::chrono::seconds(std::max<uint32_t>(60U, ttl / 2U));
+            next_refresh_ms =
+                now_ms_fn() + static_cast<int64_t>(std::max<uint32_t>(60U, ttl / 2U)) * 1000LL;
         }
     }
 

@@ -1,11 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 package org.userims.ims;
 
+import android.app.AlarmManager;
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
+import android.os.SystemClock;
 import android.telephony.ims.ImsService;
 import android.telephony.ims.feature.ImsFeature;
 import android.telephony.ims.feature.MmTelFeature;
@@ -18,6 +25,9 @@ import java.util.concurrent.ConcurrentHashMap;
 
 public final class UserImsService extends ImsService implements DaemonClient.Listener {
     private static final String TAG = "UserIms";
+    private static final String ACTION_KEEPALIVE_TICK = "org.userims.ims.action.KEEPALIVE_TICK";
+    private static final long KEEPALIVE_ALARM_INTERVAL_MS = 25_000L;
+    private static final long KEEPALIVE_WAKELOCK_MS = 2_500L;
 
     private static final class SlotController {
         final int slotId;
@@ -45,6 +55,12 @@ public final class UserImsService extends ImsService implements DaemonClient.Lis
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback networkCallback;
     private volatile long activeNetHandle = -1L;
+    private AlarmManager alarmManager;
+    private PowerManager powerManager;
+    private PowerManager.WakeLock keepaliveWakeLock;
+    private PendingIntent keepalivePendingIntent;
+    private BroadcastReceiver keepaliveReceiver;
+    private boolean keepaliveAlarmScheduled = false;
 
     @Override
     public void onCreate() {
@@ -52,12 +68,14 @@ public final class UserImsService extends ImsService implements DaemonClient.Lis
         daemonClient.addListener(this);
         daemonClient.start(this);
         registerNetworkMonitor();
+        initKeepaliveWakeup();
         Log.i(TAG, "UserImsService onCreate()");
     }
 
     @Override
     public void onDestroy() {
         mainHandler.removeCallbacks(networkReconnectRunnable);
+        shutdownKeepaliveWakeup();
         unregisterNetworkMonitor();
         daemonClient.removeListener(this);
         UserImsConnectionService.shutdownAll();
@@ -190,6 +208,7 @@ public final class UserImsService extends ImsService implements DaemonClient.Lis
     @Override
     public void onStateChanged(DaemonClient.DaemonState state) {
         syncAllSlots(state, false);
+        updateKeepaliveSchedule(state);
     }
 
     @Override
@@ -241,5 +260,108 @@ public final class UserImsService extends ImsService implements DaemonClient.Lis
 
     private SlotController getOrCreateSlot(int slotId) {
         return slots.computeIfAbsent(slotId, id -> new SlotController(id, daemonClient));
+    }
+
+    private void initKeepaliveWakeup() {
+        try {
+            alarmManager = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+            powerManager = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (powerManager != null) {
+                keepaliveWakeLock = powerManager.newWakeLock(
+                        PowerManager.PARTIAL_WAKE_LOCK, "UserIMS:Keepalive");
+                keepaliveWakeLock.setReferenceCounted(false);
+            }
+            Intent intent = new Intent(ACTION_KEEPALIVE_TICK).setPackage(getPackageName());
+            keepalivePendingIntent = PendingIntent.getBroadcast(
+                    this,
+                    0,
+                    intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            keepaliveReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent rxIntent) {
+                    DaemonClient.DaemonState st = daemonClient.getLatestState();
+                    if (st != null && st.registered) {
+                        if (powerManager != null && !powerManager.isInteractive() && keepaliveWakeLock != null) {
+                            keepaliveWakeLock.acquire(KEEPALIVE_WAKELOCK_MS);
+                        }
+                        scheduleNextKeepaliveAlarm();
+                    } else {
+                        cancelKeepaliveAlarm();
+                    }
+                }
+            };
+            registerReceiver(keepaliveReceiver, new IntentFilter(ACTION_KEEPALIVE_TICK),
+                    Context.RECEIVER_NOT_EXPORTED);
+        } catch (Throwable t) {
+            Log.w(TAG, "Keepalive wakeup init failed: " + t.getMessage());
+        }
+    }
+
+    private void shutdownKeepaliveWakeup() {
+        cancelKeepaliveAlarm();
+        if (keepaliveReceiver != null) {
+            try {
+                unregisterReceiver(keepaliveReceiver);
+            } catch (Throwable ignored) {}
+            keepaliveReceiver = null;
+        }
+        if (keepaliveWakeLock != null && keepaliveWakeLock.isHeld()) {
+            try {
+                keepaliveWakeLock.release();
+            } catch (Throwable ignored) {}
+        }
+        keepaliveWakeLock = null;
+        keepalivePendingIntent = null;
+        alarmManager = null;
+        powerManager = null;
+    }
+
+    private void updateKeepaliveSchedule(DaemonClient.DaemonState state) {
+        if (state != null && state.registered) {
+            if (!keepaliveAlarmScheduled) {
+                scheduleNextKeepaliveAlarm();
+            }
+        } else {
+            cancelKeepaliveAlarm();
+        }
+    }
+
+    private void scheduleNextKeepaliveAlarm() {
+        if (alarmManager == null || keepalivePendingIntent == null) {
+            return;
+        }
+        long triggerAt = SystemClock.elapsedRealtime() + KEEPALIVE_ALARM_INTERVAL_MS;
+        try {
+            alarmManager.setExactAndAllowWhileIdle(
+                    AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, keepalivePendingIntent);
+            keepaliveAlarmScheduled = true;
+        } catch (SecurityException se) {
+            try {
+                alarmManager.setAndAllowWhileIdle(
+                        AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, keepalivePendingIntent);
+                keepaliveAlarmScheduled = true;
+            } catch (Throwable t) {
+                keepaliveAlarmScheduled = false;
+                Log.w(TAG, "Failed to schedule keepalive alarm: " + t.getMessage());
+            }
+        } catch (Throwable t) {
+            keepaliveAlarmScheduled = false;
+            Log.w(TAG, "Failed to schedule keepalive alarm: " + t.getMessage());
+        }
+    }
+
+    private void cancelKeepaliveAlarm() {
+        keepaliveAlarmScheduled = false;
+        if (alarmManager != null && keepalivePendingIntent != null) {
+            try {
+                alarmManager.cancel(keepalivePendingIntent);
+            } catch (Throwable ignored) {}
+        }
+        if (keepaliveWakeLock != null && keepaliveWakeLock.isHeld()) {
+            try {
+                keepaliveWakeLock.release();
+            } catch (Throwable ignored) {}
+        }
     }
 }

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:type="linear"
+                android:angle="315"
+                android:startColor="#172B47"
+                android:centerColor="#0F1C30"
+                android:endColor="#09111E" />
+        </shape>
+    </item>
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:type="radial"
+                android:centerX="0.5"
+                android:centerY="0.38"
+                android:gradientRadius="44dp"
+                android:startColor="#2E38BDF8"
+                android:endColor="#0038BDF8" />
+        </shape>
+    </item>
+</layer-list>

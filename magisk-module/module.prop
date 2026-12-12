@@ -1,6 +1,6 @@
 id=userims
 name=UserIMS Userspace VoWiFi IMS
-version=v0.1.0
-versionCode=1
+version=v0.1.1
+versionCode=2
 author=UserIMS
 description=Pure-userspace Android VoWiFi ImsService powered by C++20 libuims

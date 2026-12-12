@@ -25,7 +25,17 @@ def _userims_apk_impl(ctx):
     out_apk = ctx.outputs.out
     stub_srcs = ctx.files.stub_srcs
     app_srcs = ctx.files.app_srcs
+    res_srcs = ctx.files.res_srcs
     manifest = ctx.file.manifest
+
+    res_flag = ""
+    if res_srcs:
+        first_res = res_srcs[0].path
+        idx = first_res.rfind("/res/")
+        if idx == -1:
+            fail("res_srcs must reside under a res/ directory: " + first_res)
+        res_dir = first_res[:idx + 4]
+        res_flag = '-S "{}"'.format(res_dir)
 
     script = """set -euo pipefail
 WORK="$(mktemp -d)"
@@ -61,6 +71,7 @@ java -cp "$R8_JAR" com.android.tools.r8.D8 \\
     "${{APP_CLASSES[@]}}"
 
 aapt package -f -M "{manifest}" \\
+    {res_flag} \\
     -I "$FRAMEWORK_RES" \\
     -F "$WORK/unaligned.apk"
 
@@ -90,6 +101,7 @@ cp "$WORK/signed.apk" "{out_apk}"
 """.format(
         native_so = native_so.path,
         manifest = manifest.path,
+        res_flag = res_flag,
         out_apk = out_apk.path,
     )
 
@@ -109,7 +121,7 @@ cp "$WORK/signed.apk" "{out_apk}"
     runner_script = runner_script.replace('"$WORK/app_list.txt"', '"' + app_list.path + '"')
 
     ctx.actions.run_shell(
-        inputs = [manifest, native_so, stub_list, app_list] + stub_srcs + app_srcs,
+        inputs = [manifest, native_so, stub_list, app_list] + stub_srcs + app_srcs + res_srcs,
         outputs = [out_apk],
         command = runner_script,
         mnemonic = "UserImsApk",
@@ -125,6 +137,7 @@ userims_apk = rule(
         "manifest": attr.label(allow_single_file = [".xml"], mandatory = True),
         "stub_srcs": attr.label_list(allow_files = [".java"], mandatory = True),
         "app_srcs": attr.label_list(allow_files = [".java"], mandatory = True),
+        "res_srcs": attr.label_list(allow_files = True, default = []),
         "native_so": attr.label(
             cfg = _android_arm64_transition,
             mandatory = True,

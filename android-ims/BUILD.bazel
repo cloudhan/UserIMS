@@ -7,6 +7,7 @@ userims_apk(
     manifest = "AndroidManifest.xml",
     native_so = "//native:libuims.so",
     out = "UserIms.apk",
+    res_srcs = glob(["res/**"]),
     stub_srcs = glob(["stubs/**/*.java"]),
     visibility = ["//visibility:public"],
 )

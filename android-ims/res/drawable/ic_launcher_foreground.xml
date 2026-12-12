@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Phone handset rotated +45 deg around (12, 12) to face straight right,
+         optically centered above the user-space stack at (47.8, 40.0). -->
+    <group
+        android:pivotX="12"
+        android:pivotY="12"
+        android:rotation="45"
+        android:scaleX="1.05"
+        android:scaleY="1.05"
+        android:translateX="35.8"
+        android:translateY="28.0">
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M20.01,15.38c-1.23,0 -2.42,-0.2 -3.53,-0.56c-0.35,-0.12 -0.74,-0.03 -1.01,0.24l-1.57,1.97c-2.83,-1.35 -5.48,-3.9 -6.89,-6.83l1.95,-1.66c0.27,-0.28 0.35,-0.67 0.24,-1.02c-0.37,-1.11 -0.56,-2.3 -0.56,-3.53c0,-0.54 -0.45,-0.99 -0.99,-0.99H4.19C3.65,3 3,3.24 3,3.99C3,13.28 10.73,21 20.01,21c0.71,0 0.99,-0.63 0.99,-1.18v-3.45c0,-0.54 -0.45,-0.99 -0.99,-0.99z" />
+    </group>
+
+    <!-- Concentric VoWiFi signal arcs centered on the handset axis (49.5, 40.0) -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#67E8F9"
+        android:strokeWidth="2.6"
+        android:strokeLineCap="round"
+        android:pathData="M54.47,35.97 A6.40,6.40 0 0 1 54.47,44.03" />
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#22D3EE"
+        android:strokeWidth="2.6"
+        android:strokeLineCap="round"
+        android:pathData="M58.08,32.80 A11.20,11.20 0 0 1 58.08,47.20" />
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="2.6"
+        android:strokeLineCap="round"
+        android:pathData="M61.58,29.50 A16.00,16.00 0 0 1 61.58,50.50" />
+
+    <!-- User-space IMS / SIP & RTP layer -->
+    <path
+        android:fillColor="#22D3EE"
+        android:pathData="M36.60,56.60 H71.40 A2.60,2.60 0 0 1 74.00,59.20 A2.60,2.60 0 0 1 71.40,61.80 H36.60 A2.60,2.60 0 0 1 34.00,59.20 A2.60,2.60 0 0 1 36.60,56.60 Z" />
+
+    <!-- User-space IKEv2 / lwIP transport layer -->
+    <path
+        android:fillColor="#3B82F6"
+        android:pathData="M36.60,64.20 H71.40 A2.60,2.60 0 0 1 74.00,66.80 A2.60,2.60 0 0 1 71.40,69.40 H36.60 A2.60,2.60 0 0 1 34.00,66.80 A2.60,2.60 0 0 1 36.60,64.20 Z" />
+
+    <!-- User / kernel boundary horizon (5 symmetric dashes) -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#94A3B8"
+        android:strokeWidth="1.6"
+        android:strokeLineCap="round"
+        android:pathData="M31.00,73.30 H36.36 M41.16,73.30 H46.52 M51.32,73.30 H56.68 M61.48,73.30 H66.84 M71.64,73.30 H77.00" />
+
+    <!-- Recessed kernel base (tapered well inside the 66dp circular safe zone) -->
+    <path
+        android:fillColor="#475569"
+        android:pathData="M40.10,77.20 H67.90 A2.10,2.10 0 0 1 70.00,79.30 A2.10,2.10 0 0 1 67.90,81.40 H40.10 A2.10,2.10 0 0 1 38.00,79.30 A2.10,2.10 0 0 1 40.10,77.20 Z" />
+</vector>

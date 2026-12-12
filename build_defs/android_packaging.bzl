@@ -45,9 +45,20 @@ R8_JAR="${{R8_JAR:-/opt/build-tools/r8.jar}}"
 FRAMEWORK_RES="${{FRAMEWORK_RES:-/usr/share/android-framework-res/framework-res.apk}}"
 NDK_HOME="${{ANDROID_NDK_HOME:-/opt/android-ndk}}"
 NDK_STRIP="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
-KEY_ALIAS="userims"
-KEY_PASS="android"
-KEYSTORE="$WORK/debug.keystore"
+KEY_ALIAS="${{USERIMS_KEY_ALIAS:-userims}}"
+STORE_PASS="${{USERIMS_STORE_PASS:-${{USERIMS_KEY_PASS:-android}}}}"
+KEY_PASS="${{USERIMS_KEY_PASS:-$STORE_PASS}}"
+USER_HOME="${{HOME:-}}"
+if [ -z "$USER_HOME" ]; then
+    USER_HOME="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6 || true)"
+fi
+if [ -n "${{USERIMS_KEYSTORE:-}}" ]; then
+    KEYSTORE="$USERIMS_KEYSTORE"
+elif [ -n "$USER_HOME" ] && mkdir -p "$USER_HOME/.android" 2>/dev/null && [ -w "$USER_HOME/.android" ]; then
+    KEYSTORE="$USER_HOME/.android/userims-debug.keystore"
+else
+    KEYSTORE="$WORK/debug.keystore"
+fi
 
 mkdir -p "$WORK/stubs" "$WORK/app" "$WORK/dex" "$WORK/jni/lib/arm64-v8a"
 cp "{native_so}" "$WORK/jni/lib/arm64-v8a/libuims.so"
@@ -79,18 +90,24 @@ aapt package -f -M "{manifest}" \\
 (cd "$WORK/jni" && zip -0 -q "$WORK/unaligned.apk" lib/arm64-v8a/libuims.so)
 zipalign -p -f 4 "$WORK/unaligned.apk" "$WORK/aligned.apk"
 
-keytool -genkeypair -noprompt \\
-    -keystore "$KEYSTORE" \\
-    -storepass "$KEY_PASS" \\
-    -keypass "$KEY_PASS" \\
-    -alias "$KEY_ALIAS" \\
-    -keyalg RSA -keysize 2048 -validity 10000 \\
-    -dname "CN=UserIMS, OU=IMS, O=UserIMS" >/dev/null 2>&1
+if [ ! -f "$KEYSTORE" ]; then
+    mkdir -p "$(dirname "$KEYSTORE")"
+    TMP_KS="${{KEYSTORE}}.tmp.$$"
+    keytool -genkeypair -noprompt \\
+        -keystore "$TMP_KS" \\
+        -storepass "$STORE_PASS" \\
+        -keypass "$KEY_PASS" \\
+        -alias "$KEY_ALIAS" \\
+        -keyalg RSA -keysize 2048 -validity 10000 \\
+        -dname "CN=UserIMS, OU=IMS, O=UserIMS" >/dev/null 2>&1
+    mv -n "$TMP_KS" "$KEYSTORE" 2>/dev/null || true
+    rm -f "$TMP_KS"
+fi
 
 apksigner sign \\
     --ks "$KEYSTORE" \\
     --ks-key-alias "$KEY_ALIAS" \\
-    --ks-pass "pass:$KEY_PASS" \\
+    --ks-pass "pass:$STORE_PASS" \\
     --key-pass "pass:$KEY_PASS" \\
     --out "$WORK/signed.apk" \\
     "$WORK/aligned.apk"

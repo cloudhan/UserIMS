@@ -2,6 +2,7 @@
 #include "uims/net/transport.h"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -9,34 +10,108 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 
 namespace uims::net {
 
 namespace {
 
-bool SendExact(int fd, const uint8_t* data, size_t len) {
-    size_t sent = 0;
-    while (sent < len) {
-        const ssize_t n = ::send(fd, data + sent, len - sent, 0);
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) continue;
+bool IsAborted(const AbortCheck& should_abort) {
+    return should_abort && should_abort();
+}
+
+int RemainingMs(std::chrono::steady_clock::time_point deadline) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) return 0;
+    return static_cast<int>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+}
+
+bool ConnectNonBlocking(int fd,
+                        const struct sockaddr* addr,
+                        socklen_t addrlen,
+                        std::chrono::steady_clock::time_point deadline,
+                        const AbortCheck& should_abort) {
+    const int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+        return false;
+    }
+    const int rc = ::connect(fd, addr, addrlen);
+    if (rc == 0) {
+        return true;
+    }
+    if (errno != EINPROGRESS) {
+        return false;
+    }
+    for (;;) {
+        if (IsAborted(should_abort)) return false;
+        const int rem = RemainingMs(deadline);
+        if (rem <= 0) return false;
+        struct pollfd pfd{fd, POLLOUT, 0};
+        const int prc = ::poll(&pfd, 1, std::min(rem, 50));
+        if (prc == 0) continue;
+        if (prc < 0) {
+            if (errno == EINTR) continue;
             return false;
         }
-        sent += static_cast<size_t>(n);
+        int so_err = 0;
+        socklen_t slen = sizeof(so_err);
+        return ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0;
+    }
+}
+
+bool SendExact(int fd,
+               const uint8_t* data,
+               size_t len,
+               std::chrono::steady_clock::time_point deadline,
+               const AbortCheck& should_abort) {
+    size_t sent = 0;
+    while (sent < len) {
+        if (IsAborted(should_abort)) return false;
+        const int rem = RemainingMs(deadline);
+        if (rem <= 0) return false;
+        const ssize_t n = ::send(fd, data + sent, len - sent, MSG_NOSIGNAL);
+        if (n > 0) {
+            sent += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pfd{fd, POLLOUT, 0};
+            const int prc = ::poll(&pfd, 1, std::min(rem, 50));
+            if (prc < 0 && errno != EINTR) return false;
+            continue;
+        }
+        return false;
     }
     return true;
 }
 
-bool RecvExact(int fd, uint8_t* data, size_t len) {
+bool RecvExact(int fd,
+               uint8_t* data,
+               size_t len,
+               std::chrono::steady_clock::time_point deadline,
+               const AbortCheck& should_abort) {
     size_t got = 0;
     while (got < len) {
-        const ssize_t n = ::recv(fd, data + got, len - got, 0);
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) continue;
+        if (IsAborted(should_abort)) return false;
+        const int rem = RemainingMs(deadline);
+        if (rem <= 0) return false;
+        struct pollfd pfd{fd, POLLIN, 0};
+        const int prc = ::poll(&pfd, 1, std::min(rem, 50));
+        if (prc == 0) continue;
+        if (prc < 0) {
+            if (errno == EINTR) continue;
             return false;
         }
-        got += static_cast<size_t>(n);
+        const ssize_t n = ::recv(fd, data + got, len - got, 0);
+        if (n > 0) {
+            got += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        return false;
     }
     return true;
 }
@@ -123,7 +198,7 @@ bool DirectUdpTransport::Send(std::span<const uint8_t> datagram, std::string* ou
         if (out_error) *out_error = "UDP socket closed";
         return false;
     }
-    const ssize_t n = ::send(fd_, datagram.data(), datagram.size(), 0);
+    const ssize_t n = ::send(fd_, datagram.data(), datagram.size(), MSG_NOSIGNAL);
     if (n < 0 || static_cast<size_t>(n) != datagram.size()) {
         if (out_error) *out_error = "UDP send failed";
         return false;
@@ -263,8 +338,19 @@ bool Socks5UdpTransport::Open(std::string_view proxy_host,
                               uint16_t target_port,
                               std::string_view username,
                               std::string_view password,
-                              std::string* out_error) {
+                              std::string* out_error,
+                              int timeout_ms,
+                              AbortCheck should_abort) {
     Close();
+
+    if (IsAborted(should_abort)) {
+        if (out_error) *out_error = "SOCKS5 open aborted";
+        return false;
+    }
+
+    const int eff_timeout_ms = timeout_ms > 0 ? timeout_ms : 5000;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(eff_timeout_ms);
 
     struct addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
@@ -280,9 +366,10 @@ bool Socks5UdpTransport::Open(std::string_view proxy_host,
     int tcp_fd = -1;
     std::string proxy_peer_ip;
     for (struct addrinfo* p = res; p != nullptr; p = p->ai_next) {
+        if (IsAborted(should_abort)) break;
         tcp_fd = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
         if (tcp_fd < 0) continue;
-        if (::connect(tcp_fd, p->ai_addr, p->ai_addrlen) == 0) {
+        if (ConnectNonBlocking(tcp_fd, p->ai_addr, p->ai_addrlen, deadline, should_abort)) {
             char buf[INET6_ADDRSTRLEN]{};
             if (p->ai_family == AF_INET) {
                 inet_ntop(AF_INET, &reinterpret_cast<struct sockaddr_in*>(p->ai_addr)->sin_addr,
@@ -300,7 +387,10 @@ bool Socks5UdpTransport::Open(std::string_view proxy_host,
     freeaddrinfo(res);
 
     if (tcp_fd < 0) {
-        if (out_error) *out_error = "SOCKS5 TCP connect failed";
+        if (out_error) {
+            *out_error = IsAborted(should_abort) ? "SOCKS5 TCP connect aborted"
+                                                 : "SOCKS5 TCP connect failed";
+        }
         return false;
     }
 
@@ -308,10 +398,14 @@ bool Socks5UdpTransport::Open(std::string_view proxy_host,
     std::vector<uint8_t> greet = has_auth ? std::vector<uint8_t>{0x05, 0x02, 0x00, 0x02}
                                           : std::vector<uint8_t>{0x05, 0x01, 0x00};
     uint8_t gresp[2]{};
-    if (!SendExact(tcp_fd, greet.data(), greet.size()) || !RecvExact(tcp_fd, gresp, 2) ||
+    if (!SendExact(tcp_fd, greet.data(), greet.size(), deadline, should_abort) ||
+        !RecvExact(tcp_fd, gresp, 2, deadline, should_abort) ||
         gresp[0] != 0x05 || gresp[1] == 0xff) {
         ::close(tcp_fd);
-        if (out_error) *out_error = "SOCKS5 greeting rejected";
+        if (out_error) {
+            *out_error = IsAborted(should_abort) ? "SOCKS5 greeting aborted"
+                                                 : "SOCKS5 greeting rejected";
+        }
         return false;
     }
 
@@ -328,7 +422,8 @@ bool Socks5UdpTransport::Open(std::string_view proxy_host,
         auth.push_back(static_cast<uint8_t>(password.size()));
         auth.insert(auth.end(), password.begin(), password.end());
         uint8_t aresp[2]{};
-        if (!SendExact(tcp_fd, auth.data(), auth.size()) || !RecvExact(tcp_fd, aresp, 2) ||
+        if (!SendExact(tcp_fd, auth.data(), auth.size(), deadline, should_abort) ||
+            !RecvExact(tcp_fd, aresp, 2, deadline, should_abort) ||
             aresp[1] != 0x00) {
             ::close(tcp_fd);
             if (out_error) *out_error = "SOCKS5 username/password authentication failed";
@@ -339,7 +434,8 @@ bool Socks5UdpTransport::Open(std::string_view proxy_host,
     // UDP ASSOCIATE: 05 03 00 01 0.0.0.0 0
     const uint8_t req[10] = {0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0};
     uint8_t rep_hdr[4]{};
-    if (!SendExact(tcp_fd, req, sizeof(req)) || !RecvExact(tcp_fd, rep_hdr, 4) ||
+    if (!SendExact(tcp_fd, req, sizeof(req), deadline, should_abort) ||
+        !RecvExact(tcp_fd, rep_hdr, 4, deadline, should_abort) ||
         rep_hdr[0] != 0x05 || rep_hdr[1] != 0x00) {
         ::close(tcp_fd);
         if (out_error) *out_error = "SOCKS5 UDP ASSOCIATE failed";
@@ -350,8 +446,9 @@ bool Socks5UdpTransport::Open(std::string_view proxy_host,
     uint16_t relay_port = 0;
     if (rep_hdr[3] == 0x01) {
         uint8_t buf[6]{};
-        if (!RecvExact(tcp_fd, buf, 6)) {
+        if (!RecvExact(tcp_fd, buf, 6, deadline, should_abort)) {
             ::close(tcp_fd);
+            if (out_error) *out_error = "SOCKS5 UDP ASSOCIATE reply timed out";
             return false;
         }
         char ipb[INET_ADDRSTRLEN]{};
@@ -361,8 +458,9 @@ bool Socks5UdpTransport::Open(std::string_view proxy_host,
         if (relay_ip == "0.0.0.0") relay_ip = proxy_peer_ip;
     } else if (rep_hdr[3] == 0x04) {
         uint8_t buf[18]{};
-        if (!RecvExact(tcp_fd, buf, 18)) {
+        if (!RecvExact(tcp_fd, buf, 18, deadline, should_abort)) {
             ::close(tcp_fd);
+            if (out_error) *out_error = "SOCKS5 UDP ASSOCIATE reply timed out";
             return false;
         }
         char ipb[INET6_ADDRSTRLEN]{};
@@ -419,7 +517,7 @@ bool Socks5UdpTransport::Send(std::span<const uint8_t> datagram, std::string* ou
         return false;
     }
     frame.insert(frame.end(), datagram.begin(), datagram.end());
-    const ssize_t n = ::send(udp_fd_, frame.data(), frame.size(), 0);
+    const ssize_t n = ::send(udp_fd_, frame.data(), frame.size(), MSG_NOSIGNAL);
     if (n < 0 || static_cast<size_t>(n) != frame.size()) {
         if (out_error) *out_error = "SOCKS5 UDP send failed";
         return false;

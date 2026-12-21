@@ -3,16 +3,22 @@
 #include "uims/crypto.h"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netdb.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 #include <mbedtls/net_sockets.h>
 #include <mbedtls/ssl.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <sstream>
 #include <string>
@@ -80,6 +86,204 @@ std::vector<std::string> LookupSystemHost(std::string_view host) {
     }
     freeaddrinfo(res);
     return out;
+}
+
+bool IsAborted(const AbortCheck& should_abort) {
+    return should_abort && should_abort();
+}
+
+int RemainingMs(std::chrono::steady_clock::time_point deadline) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) return 0;
+    return static_cast<int>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+}
+
+struct AbortableBioContext {
+    int fd = -1;
+    std::chrono::steady_clock::time_point deadline{};
+    AbortCheck should_abort;
+    bool aborted = false;
+};
+
+int ConnectTcpSocketWithTimeout(const std::string& host_or_ip,
+                                uint16_t port,
+                                std::chrono::steady_clock::time_point deadline,
+                                const AbortCheck& should_abort,
+                                bool* out_aborted,
+                                std::string* out_error) {
+    if (out_aborted) *out_aborted = false;
+    if (IsAborted(should_abort)) {
+        if (out_aborted) *out_aborted = true;
+        if (out_error) *out_error = "DoH TCP connect aborted";
+        return -1;
+    }
+
+    auto try_connect_addr = [&](const struct sockaddr* addr, socklen_t addrlen, int family,
+                                int socktype, int proto) -> int {
+        const int fd = ::socket(family, socktype, proto);
+        if (fd < 0) return -1;
+        const int flags = ::fcntl(fd, F_GETFL, 0);
+        if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+            ::close(fd);
+            return -1;
+        }
+        const int crc = ::connect(fd, addr, addrlen);
+        if (crc == 0) {
+            return fd;
+        }
+        if (errno != EINPROGRESS) {
+            ::close(fd);
+            return -1;
+        }
+        for (;;) {
+            if (IsAborted(should_abort)) {
+                if (out_aborted) *out_aborted = true;
+                ::close(fd);
+                return -1;
+            }
+            const int rem = RemainingMs(deadline);
+            if (rem <= 0) {
+                ::close(fd);
+                return -1;
+            }
+            struct pollfd pfd{fd, POLLOUT, 0};
+            const int prc = ::poll(&pfd, 1, std::min(rem, 50));
+            if (prc == 0) continue;
+            if (prc < 0) {
+                if (errno == EINTR) continue;
+                ::close(fd);
+                return -1;
+            }
+            int so_err = 0;
+            socklen_t slen = sizeof(so_err);
+            if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
+                return fd;
+            }
+            ::close(fd);
+            return -1;
+        }
+    };
+
+    // Fast path for numeric IPv4/IPv6 literals (skips system DNS completely).
+    struct sockaddr_storage ss{};
+    struct in_addr v4{};
+    if (inet_pton(AF_INET, host_or_ip.c_str(), &v4) == 1) {
+        auto* sin = reinterpret_cast<struct sockaddr_in*>(&ss);
+        sin->sin_family = AF_INET;
+        sin->sin_addr = v4;
+        sin->sin_port = htons(port);
+        const int fd = try_connect_addr(
+            reinterpret_cast<const struct sockaddr*>(sin), sizeof(*sin), AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (fd < 0 && out_error) {
+            *out_error = (out_aborted && *out_aborted)
+                             ? "DoH TCP connect aborted"
+                             : ("DoH TCP connect failed to " + host_or_ip);
+        }
+        return fd;
+    }
+    struct in6_addr v6{};
+    if (inet_pton(AF_INET6, host_or_ip.c_str(), &v6) == 1) {
+        auto* sin6 = reinterpret_cast<struct sockaddr_in6*>(&ss);
+        sin6->sin6_family = AF_INET6;
+        sin6->sin6_addr = v6;
+        sin6->sin6_port = htons(port);
+        const int fd = try_connect_addr(
+            reinterpret_cast<const struct sockaddr*>(sin6), sizeof(*sin6), AF_INET6, SOCK_STREAM, IPPROTO_TCP);
+        if (fd < 0 && out_error) {
+            *out_error = (out_aborted && *out_aborted)
+                             ? "DoH TCP connect aborted"
+                             : ("DoH TCP connect failed to " + host_or_ip);
+        }
+        return fd;
+    }
+
+    struct addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* res = nullptr;
+    const std::string port_str = std::to_string(port);
+    if (getaddrinfo(host_or_ip.c_str(), port_str.c_str(), &hints, &res) != 0 || !res) {
+        if (out_error) *out_error = "DoH host lookup failed for " + host_or_ip;
+        return -1;
+    }
+    int fd = -1;
+    for (struct addrinfo* p = res; p != nullptr; p = p->ai_next) {
+        fd = try_connect_addr(p->ai_addr, p->ai_addrlen, p->ai_family, p->ai_socktype, p->ai_protocol);
+        if (fd >= 0 || (out_aborted && *out_aborted)) break;
+    }
+    freeaddrinfo(res);
+    if (fd < 0 && out_error) {
+        *out_error = (out_aborted && *out_aborted)
+                         ? "DoH TCP connect aborted"
+                         : ("DoH TCP connect failed to " + host_or_ip);
+    }
+    return fd;
+}
+
+int AbortableBioSend(void* ctx, const unsigned char* buf, size_t len) {
+    auto* bio = static_cast<AbortableBioContext*>(ctx);
+    if (!bio || bio->fd < 0) return MBEDTLS_ERR_NET_INVALID_CONTEXT;
+    for (;;) {
+        if (IsAborted(bio->should_abort)) {
+            bio->aborted = true;
+            return MBEDTLS_ERR_NET_SEND_FAILED;
+        }
+        const int rem = RemainingMs(bio->deadline);
+        if (rem <= 0) {
+            return MBEDTLS_ERR_NET_SEND_FAILED;
+        }
+        const ssize_t n = ::send(bio->fd, buf, len, MSG_NOSIGNAL);
+        if (n >= 0) {
+            return static_cast<int>(n);
+        }
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            struct pollfd pfd{bio->fd, POLLOUT, 0};
+            const int prc = ::poll(&pfd, 1, std::min(rem, 50));
+            if (prc < 0 && errno != EINTR) return MBEDTLS_ERR_NET_SEND_FAILED;
+            continue;
+        }
+        return MBEDTLS_ERR_NET_SEND_FAILED;
+    }
+}
+
+int AbortableBioRecvTimeout(void* ctx, unsigned char* buf, size_t len, uint32_t timeout_ms) {
+    auto* bio = static_cast<AbortableBioContext*>(ctx);
+    if (!bio || bio->fd < 0) return MBEDTLS_ERR_NET_INVALID_CONTEXT;
+    auto eff_deadline = bio->deadline;
+    if (timeout_ms > 0) {
+        const auto local_dl =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        if (local_dl < eff_deadline) eff_deadline = local_dl;
+    }
+    for (;;) {
+        if (IsAborted(bio->should_abort)) {
+            bio->aborted = true;
+            return MBEDTLS_ERR_NET_RECV_FAILED;
+        }
+        const int rem = RemainingMs(eff_deadline);
+        if (rem <= 0) {
+            return MBEDTLS_ERR_SSL_TIMEOUT;
+        }
+        struct pollfd pfd{bio->fd, POLLIN, 0};
+        const int prc = ::poll(&pfd, 1, std::min(rem, 50));
+        if (prc == 0) continue;
+        if (prc < 0) {
+            if (errno == EINTR) continue;
+            return MBEDTLS_ERR_NET_RECV_FAILED;
+        }
+        const ssize_t n = ::recv(bio->fd, buf, len, 0);
+        if (n >= 0) {
+            return static_cast<int>(n);
+        }
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+        return MBEDTLS_ERR_NET_RECV_FAILED;
+    }
+}
+
+int AbortableBioRecv(void* ctx, unsigned char* buf, size_t len) {
+    return AbortableBioRecvTimeout(ctx, buf, len, 0);
 }
 
 }  // namespace
@@ -185,26 +389,47 @@ std::vector<std::string> ResolveEpdgViaDoh(std::string_view endpoint_host,
                                            std::string_view query_host,
                                            std::string_view ecs_subnet,
                                            int timeout_ms,
-                                           std::string* out_error) {
-    mbedtls_net_context net;
+                                           std::string* out_error,
+                                           AbortCheck should_abort,
+                                           uint16_t endpoint_port) {
+    if (IsAborted(should_abort)) {
+        if (out_error) *out_error = "DoH resolution aborted";
+        return {};
+    }
+
+    const int effective_timeout_ms = timeout_ms > 0 ? timeout_ms : 4000;
+    const auto overall_deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(effective_timeout_ms);
+    const auto connect_deadline = std::min(
+        overall_deadline,
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(std::min(effective_timeout_ms, 2500)));
+
+    std::string connect_host(endpoint_ip.empty() ? endpoint_host : endpoint_ip);
+    bool aborted = false;
+    const int fd = ConnectTcpSocketWithTimeout(
+        connect_host, endpoint_port, connect_deadline, should_abort, &aborted, out_error);
+    if (fd < 0) {
+        return {};
+    }
+
+    AbortableBioContext bio_ctx;
+    bio_ctx.fd = fd;
+    bio_ctx.deadline = overall_deadline;
+    bio_ctx.should_abort = should_abort;
+
     mbedtls_ssl_context ssl;
     mbedtls_ssl_config conf;
-    mbedtls_net_init(&net);
     mbedtls_ssl_init(&ssl);
     mbedtls_ssl_config_init(&conf);
 
     auto cleanup = [&]() {
         mbedtls_ssl_free(&ssl);
         mbedtls_ssl_config_free(&conf);
-        mbedtls_net_free(&net);
+        if (bio_ctx.fd >= 0) {
+            ::close(bio_ctx.fd);
+            bio_ctx.fd = -1;
+        }
     };
-
-    std::string connect_host(endpoint_ip.empty() ? endpoint_host : endpoint_ip);
-    if (mbedtls_net_connect(&net, connect_host.c_str(), "443", MBEDTLS_NET_PROTO_TCP) != 0) {
-        cleanup();
-        if (out_error) *out_error = "DoH TCP connect failed to " + connect_host;
-        return {};
-    }
 
     if (mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT,
                                     MBEDTLS_SSL_TRANSPORT_STREAM,
@@ -215,9 +440,7 @@ std::vector<std::string> ResolveEpdgViaDoh(std::string_view endpoint_host,
     }
     mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_NONE);
     mbedtls_ssl_conf_rng(&conf, &uims::crypto::MbedtlsRngCallback, nullptr);
-    if (timeout_ms > 0) {
-        mbedtls_ssl_conf_read_timeout(&conf, static_cast<uint32_t>(timeout_ms));
-    }
+    mbedtls_ssl_conf_read_timeout(&conf, static_cast<uint32_t>(effective_timeout_ms));
 
     std::string sni(endpoint_host);
     if (mbedtls_ssl_setup(&ssl, &conf) != 0 ||
@@ -226,13 +449,16 @@ std::vector<std::string> ResolveEpdgViaDoh(std::string_view endpoint_host,
         if (out_error) *out_error = "mbedtls_ssl_setup failed";
         return {};
     }
-    mbedtls_ssl_set_bio(&ssl, &net, mbedtls_net_send, mbedtls_net_recv, mbedtls_net_recv_timeout);
+    mbedtls_ssl_set_bio(&ssl, &bio_ctx, AbortableBioSend, AbortableBioRecv, AbortableBioRecvTimeout);
 
     int rc = 0;
     while ((rc = mbedtls_ssl_handshake(&ssl)) != 0) {
         if (rc != MBEDTLS_ERR_SSL_WANT_READ && rc != MBEDTLS_ERR_SSL_WANT_WRITE) {
+            const bool was_aborted = bio_ctx.aborted || IsAborted(should_abort);
             cleanup();
-            if (out_error) *out_error = "DoH TLS handshake failed";
+            if (out_error) {
+                *out_error = was_aborted ? "DoH TLS handshake aborted" : "DoH TLS handshake failed";
+            }
             return {};
         }
     }
@@ -258,8 +484,11 @@ std::vector<std::string> ResolveEpdgViaDoh(std::string_view endpoint_host,
             req.size() - sent);
         if (w <= 0) {
             if (w == MBEDTLS_ERR_SSL_WANT_READ || w == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
+            const bool was_aborted = bio_ctx.aborted || IsAborted(should_abort);
             cleanup();
-            if (out_error) *out_error = "DoH HTTP request write failed";
+            if (out_error) {
+                *out_error = was_aborted ? "DoH HTTP request aborted" : "DoH HTTP request write failed";
+            }
             return {};
         }
         sent += static_cast<size_t>(w);
@@ -277,7 +506,13 @@ std::vector<std::string> ResolveEpdgViaDoh(std::string_view endpoint_host,
             break;
         }
     }
+    const bool was_aborted = bio_ctx.aborted || IsAborted(should_abort);
     cleanup();
+
+    if (was_aborted) {
+        if (out_error) *out_error = "DoH HTTP read aborted";
+        return {};
+    }
 
     const size_t hdr_end = resp.find("\r\n\r\n");
     if (hdr_end == std::string::npos) {
@@ -294,11 +529,16 @@ std::vector<std::string> ResolveEpdgViaDoh(std::string_view endpoint_host,
 
 std::vector<std::string> ResolveEpdg(std::string_view host,
                                      std::string_view ecs_subnet,
-                                     std::string* out_error) {
+                                     std::string* out_error,
+                                     AbortCheck should_abort) {
     std::string normalized = ToLowerCopy(TrimCopy(host));
     while (!normalized.empty() && normalized.back() == '.') normalized.pop_back();
     if (normalized.empty()) {
         if (out_error) *out_error = "empty ePDG hostname";
+        return {};
+    }
+    if (IsAborted(should_abort)) {
+        if (out_error) *out_error = "ePDG DNS resolution aborted";
         return {};
     }
 
@@ -308,6 +548,10 @@ std::vector<std::string> ResolveEpdg(std::string_view host,
     }
 
     for (const auto& h : hosts) {
+        if (IsAborted(should_abort)) {
+            if (out_error) *out_error = "ePDG DNS resolution aborted";
+            return {};
+        }
         auto ips = LookupSystemHost(h);
         if (!ips.empty()) {
             return ips;
@@ -322,11 +566,29 @@ std::vector<std::string> ResolveEpdg(std::string_view host,
         {"dns.google", "8.8.8.8"},
         {"223.5.5.5", "223.5.5.5"},
     };
-    for (const auto& ep : kEndpoints) {
-        for (const auto& h : hosts) {
-            auto ips = ResolveEpdgViaDoh(ep.host, ep.ip, h, ecs_subnet, 5000, out_error);
+    std::array<bool, std::size(kEndpoints)> ep_unreachable{};
+    for (const auto& h : hosts) {
+        for (size_t i = 0; i < std::size(kEndpoints); ++i) {
+            if (ep_unreachable[i]) continue;
+            if (IsAborted(should_abort)) {
+                if (out_error) *out_error = "ePDG DNS resolution aborted";
+                return {};
+            }
+            std::string doh_err;
+            auto ips = ResolveEpdgViaDoh(
+                kEndpoints[i].host, kEndpoints[i].ip, h, ecs_subnet, 3500, &doh_err, should_abort);
             if (!ips.empty()) {
                 return ips;
+            }
+            if (out_error && !doh_err.empty()) {
+                *out_error = doh_err;
+            }
+            if (IsAborted(should_abort)) {
+                return {};
+            }
+            if (doh_err.find("TCP connect") != std::string::npos ||
+                doh_err.find("TLS handshake") != std::string::npos) {
+                ep_unreachable[i] = true;
             }
         }
     }

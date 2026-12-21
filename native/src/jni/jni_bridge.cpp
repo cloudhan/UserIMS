@@ -275,18 +275,24 @@ Java_org_userims_ims_NativeEngine_nativeStart(JNIEnv* env,
     auto jni_bridge = std::make_shared<JniHostBridge>(new_ref, on_host_call, on_engine_event);
     const std::string cfg = JByteArrayToString(env, config_json);
 
-    std::lock_guard<std::mutex> lock(g_engine_mu);
-    g_engine.Stop();
-    if (g_bridge) {
-        g_bridge->Release();
-        g_bridge.reset();
-    }
-    g_bridge = jni_bridge;
-    const std::string err = g_engine.Start(jni_bridge, cfg);
-    if (!err.empty()) {
+    std::shared_ptr<JniHostBridge> old_bridge;
+    std::string err;
+    {
+        std::lock_guard<std::mutex> lock(g_engine_mu);
         g_engine.Stop();
-        g_bridge->Release();
-        g_bridge.reset();
+        old_bridge = std::move(g_bridge);
+        g_bridge = jni_bridge;
+        err = g_engine.Start(jni_bridge, cfg);
+        if (!err.empty()) {
+            g_engine.Stop();
+            g_bridge.reset();
+        }
+    }
+    if (old_bridge) {
+        old_bridge->Release();
+    }
+    if (!err.empty()) {
+        jni_bridge->Release();
         return StringToJByteArray(env, err);
     }
     return env->NewByteArray(0);
@@ -294,11 +300,14 @@ Java_org_userims_ims_NativeEngine_nativeStart(JNIEnv* env,
 
 JNIEXPORT void JNICALL
 Java_org_userims_ims_NativeEngine_nativeStop(JNIEnv* /*env*/, jclass /*clazz*/) {
-    std::lock_guard<std::mutex> lock(g_engine_mu);
-    g_engine.Stop();
-    if (g_bridge) {
-        g_bridge->Release();
-        g_bridge.reset();
+    std::shared_ptr<JniHostBridge> old_bridge;
+    {
+        std::lock_guard<std::mutex> lock(g_engine_mu);
+        g_engine.Stop();
+        old_bridge = std::move(g_bridge);
+    }
+    if (old_bridge) {
+        old_bridge->Release();
     }
 }
 

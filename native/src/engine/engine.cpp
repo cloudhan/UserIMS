@@ -465,7 +465,7 @@ void Engine::Stop() {
     std::string idle_json;
     {
         std::lock_guard<std::mutex> lock(mu_);
-        prev_bridge = bridge_;
+        prev_bridge = std::move(bridge_);
         running_ = false;
         state_.phase = "idle";
         state_.registered = false;
@@ -486,10 +486,6 @@ void Engine::Stop() {
         prev_bridge->OnEvent("state", bytes);
     }
 
-    {
-        std::lock_guard<std::mutex> lock(mu_);
-        bridge_.reset();
-    }
     LogInfo("native C++ VoWiFi engine stopped");
 }
 
@@ -909,7 +905,8 @@ void Engine::RunOneSession(bool* out_had_registration, std::string* out_error) {
         epdg_ips.push_back(cleaned);
     } else {
         std::string dns_err;
-        epdg_ips = net::ResolveEpdg(epdg_host, profile.ecs_subnet, &dns_err);
+        epdg_ips = net::ResolveEpdg(epdg_host, profile.ecs_subnet, &dns_err, aborted);
+        if (aborted()) return;
         if (epdg_ips.empty()) {
             *out_error = dns_err.empty() ? ("ePDG DNS resolution failed for " + epdg_host) : dns_err;
             return;
@@ -951,7 +948,7 @@ void Engine::RunOneSession(bool* out_had_registration, std::string* out_error) {
         uint16_t local_port = cfg.ike_port;
         if (use_socks5) {
             socks_tx = std::make_unique<net::Socks5UdpTransport>();
-            if (!socks_tx->Open(socks_host, socks_port, ip, cfg.ike_port, "", "", &tx_err)) {
+            if (!socks_tx->Open(socks_host, socks_port, ip, cfg.ike_port, "", "", &tx_err, 5000, aborted)) {
                 ike_last_err = tx_err;
                 continue;
             }
@@ -978,6 +975,7 @@ void Engine::RunOneSession(bool* out_had_registration, std::string* out_error) {
         ike_cfg.remote_ip = ip;
         ike_cfg.remote_port = cfg.ike_port;
         ike_cfg.nat_t_encap = true;
+        ike_cfg.should_abort = aborted;
         ike_cfg.umts_auth_cb = [&bridge, &aborted](std::span<const uint8_t> rand16,
                                                    std::span<const uint8_t> autn16) {
             if (aborted()) return AkaAuthResult{};
@@ -995,6 +993,7 @@ void Engine::RunOneSession(bool* out_had_registration, std::string* out_error) {
             ike_connected = true;
             break;
         }
+        if (aborted()) return;
         ike_last_err = conn_err;
         LogWarn("IKEv2 attempt failed: " + conn_err);
     }
@@ -1191,6 +1190,7 @@ void Engine::RunOneSession(bool* out_had_registration, std::string* out_error) {
                 return PerformBridgeAka(bridge, ims_aka_app, rand16, autn16);
             };
             ims_cfg.pump_io = pump_once;
+            ims_cfg.should_abort = aborted;
 
             auto candidate = std::make_unique<ims::ImsClient>(ims_cfg, &netstack, &transport_esp);
             std::string reg_err;
@@ -1371,7 +1371,7 @@ void Engine::RunOneSession(bool* out_had_registration, std::string* out_error) {
     }
 
     session->call_manager->CloseAll();
-    if (stop_requested_.load()) {
+    if (stop_requested_.load() && !ike_peer_deleted.load() && !reconnect_requested_.load()) {
         std::string unreg_err;
         (void)ims_client->Unregister(&unreg_err);
     }

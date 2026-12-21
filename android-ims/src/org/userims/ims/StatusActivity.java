@@ -79,7 +79,7 @@ public final class StatusActivity extends Activity implements DaemonClient.Liste
         setContentView(buildUi());
 
         daemonClient.addListener(this);
-        daemonClient.start(this);
+        daemonClient.startAsync(this);
         renderAll();
         refreshAllAsync();
     }
@@ -184,10 +184,10 @@ public final class StatusActivity extends Activity implements DaemonClient.Liste
             if (updatingSwitches) {
                 return;
             }
-            new Thread(() -> {
+            daemonClient.runControlAsync(() -> {
                 daemonClient.setEngineEnabled(StatusActivity.this, checked);
                 refreshAllAsync();
-            }, "UserImsMasterToggle").start();
+            });
         });
         bar.addView(masterSwitch);
 
@@ -553,12 +553,12 @@ public final class StatusActivity extends Activity implements DaemonClient.Liste
                     String entered = input.getText() != null ? input.getText().toString().trim() : "";
                     String epdg = isEpdg ? entered : daemonClient.getEpdgOverride();
                     String socks = isEpdg ? daemonClient.getSocks5Proxy() : entered;
-                    new Thread(() -> daemonClient.updateAdvancedConfig(StatusActivity.this, epdg, socks)).start();
+                    daemonClient.runControlAsync(() -> daemonClient.updateAdvancedConfig(StatusActivity.this, epdg, socks));
                 })
                 .setNeutralButton("清除", (d, w) -> {
                     String epdg = isEpdg ? "" : daemonClient.getEpdgOverride();
                     String socks = isEpdg ? daemonClient.getSocks5Proxy() : "";
-                    new Thread(() -> daemonClient.updateAdvancedConfig(StatusActivity.this, epdg, socks)).start();
+                    daemonClient.runControlAsync(() -> daemonClient.updateAdvancedConfig(StatusActivity.this, epdg, socks));
                 })
                 .setNegativeButton("取消", null)
                 .show();
@@ -872,14 +872,14 @@ public final class StatusActivity extends Activity implements DaemonClient.Liste
                 .setTitle("切换 UserIMS 承载卡槽")
                 .setMessage("确定将 SIM " + (newSlotId + 1)
                         + " 设为 UserIMS VoWiFi 卡吗？\n\n原卡槽的 CarrierConfig 与无线电静默状态将被还原，恢复为正常蜂窝通信。")
-                .setPositiveButton("确定切换", (d, w) -> new Thread(() -> {
+                .setPositiveButton("确定切换", (d, w) -> daemonClient.runControlAsync(() -> {
                     String err = daemonClient.selectTargetSlot(StatusActivity.this, newSlotId);
                     refreshAllAsync();
                     runOnUiThread(() -> Toast.makeText(
                             StatusActivity.this,
                             err.isEmpty() ? ("已切换到 SIM " + (newSlotId + 1)) : ("切换完成但有告警: " + err),
                             Toast.LENGTH_LONG).show());
-                }, "UserImsSwitchSlot").start())
+                }))
                 .setNegativeButton("取消", null)
                 .show();
     }

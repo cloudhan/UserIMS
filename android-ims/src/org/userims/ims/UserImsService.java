@@ -66,7 +66,7 @@ public final class UserImsService extends ImsService implements DaemonClient.Lis
     public void onCreate() {
         super.onCreate();
         daemonClient.addListener(this);
-        daemonClient.start(this);
+        daemonClient.startAsync(this);
         registerNetworkMonitor();
         initKeepaliveWakeup();
         Log.i(TAG, "UserImsService onCreate()");
@@ -106,10 +106,18 @@ public final class UserImsService extends ImsService implements DaemonClient.Lis
                     activeNetHandle = handle;
                     DaemonClient.DaemonState st = daemonClient.getLatestState();
                     boolean networkSwitched = (prev != -1L && prev != handle);
-                    boolean cameOnlineWhileFailed = (prev == -1L && st != null && !st.registered && "failed".equals(st.phase));
-                    if (networkSwitched || cameOnlineWhileFailed) {
+                    boolean cameOnlineWhileUnregistered = (prev == -1L && st != null && !st.registered);
+                    if (networkSwitched || cameOnlineWhileUnregistered) {
                         mainHandler.removeCallbacks(networkReconnectRunnable);
                         mainHandler.postDelayed(networkReconnectRunnable, 1500L);
+                    }
+                }
+
+                @Override
+                public void onLost(Network network) {
+                    long handle = network != null ? network.getNetworkHandle() : -1L;
+                    if (handle != -1L && activeNetHandle == handle) {
+                        activeNetHandle = -1L;
                     }
                 }
             };
@@ -146,7 +154,7 @@ public final class UserImsService extends ImsService implements DaemonClient.Lis
     @Override
     public void readyForFeatureCreation() {
         Log.i(TAG, "readyForFeatureCreation()");
-        daemonClient.start(this);
+        daemonClient.startAsync(this);
     }
 
     @Override

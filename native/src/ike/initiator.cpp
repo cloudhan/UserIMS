@@ -6,6 +6,7 @@
 #include <arpa/inet.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <memory>
 #include <vector>
@@ -36,18 +37,55 @@ bool SendAndRecvPacket(IkeDatagramTransport& transport,
                        bool nat_t,
                        int timeout_ms,
                        int max_retransmits,
+                       const std::function<bool()>& should_abort,
                        std::function<bool(std::span<const uint8_t> pkt, std::string* err)> on_packet,
                        std::string* out_error) {
+    auto is_aborted = [&]() { return should_abort && should_abort(); };
     std::vector<uint8_t> wire = nat_t ? PrependNonEspMarker(raw_ike)
                                       : std::vector<uint8_t>(raw_ike.begin(), raw_ike.end());
     for (int attempt = 0; attempt <= max_retransmits; ++attempt) {
+        if (is_aborted()) {
+            if (out_error) *out_error = "IKE exchange aborted";
+            return false;
+        }
         if (!transport.Send(wire, out_error)) {
             return false;
         }
+        const auto attempt_deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
         for (;;) {
+            if (is_aborted()) {
+                if (out_error) *out_error = "IKE exchange aborted";
+                return false;
+            }
+            int slice_ms = timeout_ms;
+            if (should_abort) {
+                const auto now = std::chrono::steady_clock::now();
+                const int rem = static_cast<int>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(attempt_deadline - now).count());
+                if (rem <= 0) {
+                    if (attempt == max_retransmits) {
+                        if (out_error) *out_error = "IKE recv timeout";
+                        return false;
+                    }
+                    break;
+                }
+                slice_ms = std::min(rem, 150);
+            }
             std::vector<uint8_t> dgram;
             std::string recv_err;
-            if (!transport.Recv(&dgram, timeout_ms, &recv_err)) {
+            if (!transport.Recv(&dgram, slice_ms, &recv_err)) {
+                if (is_aborted()) {
+                    if (out_error) *out_error = "IKE exchange aborted";
+                    return false;
+                }
+                const bool is_timeout =
+                    recv_err.find("timed out") != std::string::npos ||
+                    recv_err.find("timeout") != std::string::npos;
+                if (should_abort && is_timeout &&
+                    std::chrono::steady_clock::now() < attempt_deadline) {
+                    continue;
+                }
                 if (attempt == max_retransmits) {
                     if (out_error) *out_error = recv_err.empty() ? "IKE recv timeout" : recv_err;
                     return false;
@@ -81,12 +119,13 @@ bool ReceiveProtectedPayloads(IkeDatagramTransport& transport,
                               uint32_t expected_msg_id,
                               int timeout_ms,
                               int max_retransmits,
+                              const std::function<bool()>& should_abort,
                               IkeHeader* out_hdr,
                               std::vector<IkePayload>* out_payloads,
                               std::string* out_error) {
     SkfReassembler reassembler;
     return SendAndRecvPacket(
-        transport, tx_ike, nat_t, timeout_ms, max_retransmits,
+        transport, tx_ike, nat_t, timeout_ms, max_retransmits, should_abort,
         [&](std::span<const uint8_t> pkt, std::string* err) -> bool {
             IkeHeader hdr{};
             std::span<const uint8_t> body;
@@ -218,7 +257,7 @@ bool IkeInitiator::Connect(IkeDatagramTransport& transport,
         bool need_retry = false;
         const bool ok = SendAndRecvPacket(
             transport, init_req_raw, cfg_.nat_t_encap,
-            cfg_.retransmit_timeout_ms, cfg_.max_retransmits,
+            cfg_.retransmit_timeout_ms, cfg_.max_retransmits, cfg_.should_abort,
             [&](std::span<const uint8_t> pkt, std::string* err) -> bool {
                 IkeHeader rhdr{};
                 std::span<const uint8_t> rbody;
@@ -384,7 +423,7 @@ bool IkeInitiator::Connect(IkeDatagramTransport& transport,
     IkeHeader rhdr{};
     if (!ReceiveProtectedPayloads(transport, tx_pkt, res.ike_suite, res.ike_keys, cfg_.nat_t_encap,
                                   msg_id, cfg_.retransmit_timeout_ms, cfg_.max_retransmits,
-                                  &rhdr, &rpayloads, out_error)) {
+                                  cfg_.should_abort, &rhdr, &rpayloads, out_error)) {
         return false;
     }
 
@@ -478,7 +517,7 @@ bool IkeInitiator::Connect(IkeDatagramTransport& transport,
         if (!ReceiveProtectedPayloads(transport, tx_pkt, res.ike_suite, res.ike_keys,
                                       cfg_.nat_t_encap, msg_id,
                                       cfg_.retransmit_timeout_ms, cfg_.max_retransmits,
-                                      &rhdr, &rpayloads, out_error)) {
+                                      cfg_.should_abort, &rhdr, &rpayloads, out_error)) {
             return false;
         }
         if (!inspect_common_notifies(rpayloads)) return false;
@@ -501,7 +540,7 @@ bool IkeInitiator::Connect(IkeDatagramTransport& transport,
     if (!ReceiveProtectedPayloads(transport, tx_pkt, res.ike_suite, res.ike_keys,
                                   cfg_.nat_t_encap, msg_id,
                                   cfg_.retransmit_timeout_ms, cfg_.max_retransmits,
-                                  &rhdr, &rpayloads, out_error)) {
+                                  cfg_.should_abort, &rhdr, &rpayloads, out_error)) {
         return false;
     }
     if (!inspect_common_notifies(rpayloads)) return false;

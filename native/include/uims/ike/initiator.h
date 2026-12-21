@@ -8,6 +8,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <vector>
@@ -38,6 +39,7 @@ struct IkeConfig {
 
     int retransmit_timeout_ms = 3000;
     int max_retransmits = 3;
+    std::function<bool()> should_abort;
 };
 
 struct TunnelNegotiationResult {

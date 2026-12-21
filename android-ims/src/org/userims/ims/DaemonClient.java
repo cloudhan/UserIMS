@@ -179,10 +179,17 @@ public final class DaemonClient {
     }
 
     private final CopyOnWriteArrayList<Listener> listeners = new CopyOnWriteArrayList<>();
-    private final Object lock = new Object();
+    private final Object initLock = new Object();
+    private final Object lifecycleLock = new Object();
+    private final Object pendingEventsLock = new Object();
     private final Object logLock = new Object();
     private final ArrayDeque<String> recentLogs = new ArrayDeque<>(MAX_RECENT_LOGS);
     private final Map<Integer, SmsEvent> pendingEvents = new LinkedHashMap<>();
+    private final ExecutorService controlExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "UserImsControl");
+        t.setDaemon(true);
+        return t;
+    });
     private final ExecutorService eventExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "UserImsEventDispatch");
         t.setDaemon(true);
@@ -190,11 +197,11 @@ public final class DaemonClient {
     });
 
     private volatile DaemonState latestState = DaemonState.disconnected("not started");
-    private Context appContext;
-    private UserImsPrefs prefs;
-    private LocalSimBridge simBridge;
-    private boolean startupPoliciesApplied = false;
-    private boolean started = false;
+    private volatile Context appContext;
+    private volatile UserImsPrefs prefs;
+    private volatile LocalSimBridge simBridge;
+    private volatile boolean startupPoliciesApplied = false;
+    private volatile boolean started = false;
     private String lastLoggedPhase = "";
     private String lastLoggedError = "";
 
@@ -223,47 +230,70 @@ public final class DaemonClient {
 
     private DaemonClient() {}
 
-    private void ensureInitializedLocked(Context context) {
+    private void ensureBridgeInitialized(Context context) {
         if (context == null) {
             return;
         }
-        Context ctx = context.getApplicationContext();
-        if (appContext == null) {
-            appContext = ctx != null ? ctx : context;
-        }
-        if (prefs == null) {
-            prefs = new UserImsPrefs(appContext);
-        }
-        if (simBridge == null) {
-            simBridge = new LocalSimBridge(appContext);
-            int savedSlot = prefs.getTargetSlot();
-            if (savedSlot >= 0) {
-                simBridge.setTargetSlot(savedSlot);
-            } else {
-                // Trigger initial deterministic slot binding when a SIM is present.
-                simBridge.getTargetSubId();
+        synchronized (initLock) {
+            Context ctx = context.getApplicationContext();
+            if (appContext == null) {
+                appContext = ctx != null ? ctx : context;
             }
-        }
-        if (!startupPoliciesApplied) {
-            startupPoliciesApplied = true;
-            String ccErr = simBridge.applyCarrierConfigForTargetSlot();
-            if (ccErr.isEmpty()) {
-                appendLog("Synced CarrierConfig for Slot " + (simBridge.getTargetSlot() + 1));
-            } else {
-                appendLog("CarrierConfig sync deferred: " + ccErr);
+            if (prefs == null) {
+                prefs = new UserImsPrefs(appContext);
             }
-            if (prefs.isRadioSilenceEnabled() && simBridge.getTargetSlot() >= 0) {
-                LocalSimBridge.RadioSilenceResult res =
-                        simBridge.setSlotRadioSilence(simBridge.getTargetSlot(), true);
-                appendLog("Boot radio silence (" + (res.ok ? "ok" : "warn") + "): " + res.detail);
+            if (simBridge == null) {
+                LocalSimBridge bridge = new LocalSimBridge(appContext);
+                int savedSlot = prefs.getTargetSlot();
+                if (savedSlot >= 0) {
+                    bridge.setTargetSlot(savedSlot);
+                } else {
+                    // Trigger initial deterministic slot binding when a SIM is present.
+                    bridge.getTargetSubId();
+                }
+                simBridge = bridge;
             }
         }
     }
 
-    public void initializeBridgeOnly(Context context) {
-        synchronized (lock) {
-            ensureInitializedLocked(context);
+    private void applyStartupPoliciesOnceLocked() {
+        if (startupPoliciesApplied) {
+            return;
         }
+        LocalSimBridge bridge = simBridge;
+        UserImsPrefs p = prefs;
+        if (bridge == null || p == null) {
+            return;
+        }
+        startupPoliciesApplied = true;
+        String ccErr = bridge.applyCarrierConfigForTargetSlot();
+        if (ccErr.isEmpty()) {
+            appendLog("Synced CarrierConfig for Slot " + (bridge.getTargetSlot() + 1));
+        } else {
+            appendLog("CarrierConfig sync deferred: " + ccErr);
+        }
+        if (p.isRadioSilenceEnabled() && bridge.getTargetSlot() >= 0) {
+            LocalSimBridge.RadioSilenceResult res =
+                    bridge.setSlotRadioSilence(bridge.getTargetSlot(), true);
+            appendLog("Boot radio silence (" + (res.ok ? "ok" : "warn") + "): " + res.detail);
+        }
+    }
+
+    public void initializeBridgeOnly(Context context) {
+        ensureBridgeInitialized(context);
+    }
+
+    public void runControlAsync(Runnable task) {
+        if (task != null) {
+            controlExecutor.execute(task);
+        }
+    }
+
+    public void startAsync(Context context) {
+        final Context ctx = context != null && context.getApplicationContext() != null
+                ? context.getApplicationContext()
+                : context;
+        controlExecutor.execute(() -> start(ctx));
     }
 
     public void start(Context context) {
@@ -271,85 +301,90 @@ public final class DaemonClient {
             start();
             return;
         }
-        boolean shouldFetchState = false;
-        synchronized (lock) {
-            ensureInitializedLocked(context);
-            if (!prefs.isVoWifiEnabled()) {
-                if (!started) {
-                    DaemonState paused = DaemonState.disconnected("paused by user");
-                    latestState = paused;
-                    dispatchStateAsync(paused);
-                }
-                return;
-            }
-            if (started) {
-                return;
-            }
-            if (!NativeEngine.isLoaded()) {
-                DaemonState err = DaemonState.disconnected("native library failed: " + NativeEngine.getLoadError());
-                latestState = err;
-                appendLog("Native library error: " + NativeEngine.getLoadError());
-                dispatchStateAsync(err);
-                return;
-            }
-
-            try {
-                JSONObject cfg = new JSONObject();
-                cfg.put("device_id", "android-ims");
-                cfg.put("dataplane", "netstack");
-                cfg.put("verbose", true);
-                String epdg = prefs.getEpdgOverride();
-                if (!epdg.isEmpty()) {
-                    cfg.put("epdg", epdg);
-                }
-                String socks5 = prefs.getSocks5Proxy();
-                if (!socks5.isEmpty()) {
-                    cfg.put("socks5", socks5);
-                }
-
-                String startErr = NativeEngine.start(jniBridge, cfg.toString());
-                if (startErr != null && !startErr.isEmpty()) {
-                    String errMsg = startErr;
-                    try {
-                        JSONObject errObj = new JSONObject(startErr);
-                        String parsed = errObj.optString("error", "");
-                        if (!parsed.isEmpty()) {
-                            errMsg = parsed;
-                        }
-                    } catch (Throwable ignored) {}
-                    DaemonState err = DaemonState.disconnected(errMsg);
-                    latestState = err;
-                    appendLog("Engine start failed: " + errMsg);
-                    dispatchStateAsync(err);
-                    Log.e(TAG, "NativeEngine.start failed: " + errMsg);
-                    return;
-                }
-            } catch (Throwable t) {
-                DaemonState err = DaemonState.disconnected(t.getMessage());
-                latestState = err;
-                appendLog("Engine start exception: " + t.getMessage());
-                dispatchStateAsync(err);
-                Log.e(TAG, "DaemonClient.start exception: " + t.getMessage());
-                return;
-            }
-            started = true;
-            shouldFetchState = true;
-            appendLog("Native JNI engine started (slot " + (getTargetSlot() + 1) + ")");
-            Log.i(TAG, "UserIMS in-process native JNI engine started");
+        boolean shouldFetchState;
+        synchronized (lifecycleLock) {
+            shouldFetchState = startLocked(context);
         }
         if (shouldFetchState) {
             fetchState();
         }
     }
 
-    public void start() {
-        Context ctx;
-        synchronized (lock) {
-            if (started) {
-                return;
+    private boolean startLocked(Context context) {
+        ensureBridgeInitialized(context);
+        applyStartupPoliciesOnceLocked();
+        UserImsPrefs p = prefs;
+        if (p != null && !p.isVoWifiEnabled()) {
+            if (!started) {
+                DaemonState paused = DaemonState.disconnected("paused by user");
+                latestState = paused;
+                dispatchStateAsync(paused);
             }
-            ctx = appContext;
+            return false;
         }
+        if (started) {
+            return false;
+        }
+        if (!NativeEngine.isLoaded()) {
+            DaemonState err = DaemonState.disconnected("native library failed: " + NativeEngine.getLoadError());
+            latestState = err;
+            appendLog("Native library error: " + NativeEngine.getLoadError());
+            dispatchStateAsync(err);
+            return false;
+        }
+
+        try {
+            JSONObject cfg = new JSONObject();
+            cfg.put("device_id", "android-ims");
+            cfg.put("dataplane", "netstack");
+            cfg.put("verbose", true);
+            String epdg = p != null ? p.getEpdgOverride() : "";
+            if (!epdg.isEmpty()) {
+                cfg.put("epdg", epdg);
+            }
+            String socks5 = p != null ? p.getSocks5Proxy() : "";
+            if (!socks5.isEmpty()) {
+                cfg.put("socks5", socks5);
+            }
+
+            started = true;
+            String startErr = NativeEngine.start(jniBridge, cfg.toString());
+            if (startErr != null && !startErr.isEmpty()) {
+                started = false;
+                String errMsg = startErr;
+                try {
+                    JSONObject errObj = new JSONObject(startErr);
+                    String parsed = errObj.optString("error", "");
+                    if (!parsed.isEmpty()) {
+                        errMsg = parsed;
+                    }
+                } catch (Throwable ignored) {}
+                DaemonState err = DaemonState.disconnected(errMsg);
+                latestState = err;
+                appendLog("Engine start failed: " + errMsg);
+                dispatchStateAsync(err);
+                Log.e(TAG, "NativeEngine.start failed: " + errMsg);
+                return false;
+            }
+        } catch (Throwable t) {
+            started = false;
+            DaemonState err = DaemonState.disconnected(t.getMessage());
+            latestState = err;
+            appendLog("Engine start exception: " + t.getMessage());
+            dispatchStateAsync(err);
+            Log.e(TAG, "DaemonClient.start exception: " + t.getMessage());
+            return false;
+        }
+        appendLog("Native JNI engine started (slot " + (getTargetSlot() + 1) + ")");
+        Log.i(TAG, "UserIMS in-process native JNI engine started");
+        return true;
+    }
+
+    public void start() {
+        if (started) {
+            return;
+        }
+        Context ctx = appContext;
         if (ctx != null) {
             start(ctx);
         } else {
@@ -358,22 +393,25 @@ public final class DaemonClient {
     }
 
     public void stop() {
-        synchronized (lock) {
-            if (!started) {
-                return;
-            }
-            started = false;
+        synchronized (lifecycleLock) {
+            stopLocked();
         }
+    }
+
+    private void stopLocked() {
+        if (!started) {
+            return;
+        }
+        started = false;
         NativeEngine.stop();
         appendLog("Native JNI engine stopped");
+        UserImsPrefs p = prefs;
         updateState(DaemonState.disconnected(
-                prefs != null && !prefs.isVoWifiEnabled() ? "paused by user" : "stopped"));
+                p != null && !p.isVoWifiEnabled() ? "paused by user" : "stopped"));
     }
 
     public boolean isStarted() {
-        synchronized (lock) {
-            return started;
-        }
+        return started;
     }
 
     public boolean isEngineEnabled() {
@@ -382,18 +420,23 @@ public final class DaemonClient {
     }
 
     public void setEngineEnabled(Context context, boolean enabled) {
-        synchronized (lock) {
-            ensureInitializedLocked(context);
-            if (prefs != null) {
-                prefs.setVoWifiEnabled(enabled);
+        boolean shouldFetchState = false;
+        synchronized (lifecycleLock) {
+            ensureBridgeInitialized(context);
+            UserImsPrefs p = prefs;
+            if (p != null) {
+                p.setVoWifiEnabled(enabled);
+            }
+            if (enabled) {
+                appendLog("VoWiFi enabled by user");
+                shouldFetchState = startLocked(context != null ? context : appContext);
+            } else {
+                appendLog("VoWiFi paused by user");
+                stopLocked();
             }
         }
-        if (enabled) {
-            appendLog("VoWiFi enabled by user");
-            start(context != null ? context : appContext);
-        } else {
-            appendLog("VoWiFi paused by user");
-            stop();
+        if (shouldFetchState) {
+            fetchState();
         }
         dispatchConfigChangedAsync();
     }
@@ -428,19 +471,16 @@ public final class DaemonClient {
     }
 
     public LocalSimBridge.RadioSilenceResult setTargetRadioSilence(Context context, boolean silence) {
-        LocalSimBridge bridge;
-        int targetSlot;
-        synchronized (lock) {
-            ensureInitializedLocked(context);
-            bridge = simBridge;
-            targetSlot = bridge != null ? bridge.getTargetSlot() : -1;
-        }
+        ensureBridgeInitialized(context);
+        LocalSimBridge bridge = simBridge;
+        int targetSlot = bridge != null ? bridge.getTargetSlot() : -1;
         if (bridge == null || targetSlot < 0) {
             return new LocalSimBridge.RadioSilenceResult(false, "none", "No target SIM slot selected", 2, false);
         }
         LocalSimBridge.RadioSilenceResult res = bridge.setSlotRadioSilence(targetSlot, silence);
-        if (res.ok && prefs != null) {
-            prefs.setRadioSilenceEnabled(silence);
+        UserImsPrefs p = prefs;
+        if (res.ok && p != null) {
+            p.setRadioSilenceEnabled(silence);
         }
         appendLog("Radio silence Slot " + (targetSlot + 1) + " -> " + silence
                 + " (" + (res.ok ? res.method : "failed") + ": " + res.detail + ")");
@@ -449,72 +489,72 @@ public final class DaemonClient {
     }
 
     public String selectTargetSlot(Context context, int newSlotId) {
-        LocalSimBridge bridge;
-        int oldSlot;
-        synchronized (lock) {
-            ensureInitializedLocked(context);
-            bridge = simBridge;
-            oldSlot = bridge != null ? bridge.getTargetSlot() : -1;
-        }
-        if (bridge == null) {
-            return "LocalSimBridge unavailable";
-        }
-        if (newSlotId < 0) {
-            return "Invalid SIM slot index";
-        }
-        if (oldSlot == newSlotId) {
-            return "";
-        }
+        boolean shouldFetchState = false;
+        String ccErr;
+        synchronized (lifecycleLock) {
+            ensureBridgeInitialized(context);
+            LocalSimBridge bridge = simBridge;
+            int oldSlot = bridge != null ? bridge.getTargetSlot() : -1;
+            if (bridge == null) {
+                return "LocalSimBridge unavailable";
+            }
+            if (newSlotId < 0) {
+                return "Invalid SIM slot index";
+            }
+            if (oldSlot == newSlotId) {
+                return "";
+            }
 
-        int oldSubId = -1;
-        for (LocalSimBridge.SimSlotInfo info : bridge.listSimSlots()) {
-            if (info.slotId == oldSlot) {
-                oldSubId = info.subId;
-                break;
+            int oldSubId = -1;
+            for (LocalSimBridge.SimSlotInfo info : bridge.listSimSlots()) {
+                if (info.slotId == oldSlot) {
+                    oldSubId = info.subId;
+                    break;
+                }
+            }
+
+            if (started) {
+                stopLocked();
+            }
+
+            UserImsPrefs p = prefs;
+            if (oldSlot >= 0) {
+                if (p != null && p.isRadioSilenceEnabled()) {
+                    LocalSimBridge.RadioSilenceResult restoreRes = bridge.setSlotRadioSilence(oldSlot, false);
+                    appendLog("Restored cellular radio on previous Slot " + (oldSlot + 1) + ": " + restoreRes.detail);
+                    p.setRadioSilenceEnabled(false);
+                }
+                if (oldSubId > 0) {
+                    bridge.clearCarrierConfig(oldSubId);
+                    appendLog("Cleared CarrierConfig on previous Slot " + (oldSlot + 1) + " (subId=" + oldSubId + ")");
+                }
+            }
+
+            bridge.setTargetSlot(newSlotId);
+            if (p != null) {
+                p.setTargetIccid("");
+            }
+            ccErr = bridge.applyCarrierConfigForTargetSlot();
+            if (ccErr.isEmpty()) {
+                appendLog("Switched UserIMS target to Slot " + (newSlotId + 1));
+            } else {
+                appendLog("Switched to Slot " + (newSlotId + 1) + " (CarrierConfig warn: " + ccErr + ")");
+            }
+
+            if (isEngineEnabled()) {
+                shouldFetchState = startLocked(context != null ? context : appContext);
             }
         }
-
-        boolean wasRunning = isStarted();
-        if (wasRunning) {
-            stop();
+        if (shouldFetchState) {
+            fetchState();
         }
-
-        if (oldSlot >= 0) {
-            if (prefs != null && prefs.isRadioSilenceEnabled()) {
-                LocalSimBridge.RadioSilenceResult restoreRes = bridge.setSlotRadioSilence(oldSlot, false);
-                appendLog("Restored cellular radio on previous Slot " + (oldSlot + 1) + ": " + restoreRes.detail);
-                prefs.setRadioSilenceEnabled(false);
-            }
-            if (oldSubId > 0) {
-                bridge.clearCarrierConfig(oldSubId);
-                appendLog("Cleared CarrierConfig on previous Slot " + (oldSlot + 1) + " (subId=" + oldSubId + ")");
-            }
-        }
-
-        bridge.setTargetSlot(newSlotId);
-        if (prefs != null) {
-            prefs.setTargetIccid("");
-        }
-        String ccErr = bridge.applyCarrierConfigForTargetSlot();
-        if (ccErr.isEmpty()) {
-            appendLog("Switched UserIMS target to Slot " + (newSlotId + 1));
-        } else {
-            appendLog("Switched to Slot " + (newSlotId + 1) + " (CarrierConfig warn: " + ccErr + ")");
-        }
-
         dispatchConfigChangedAsync();
-        if (isEngineEnabled()) {
-            start(context != null ? context : appContext);
-        }
         return ccErr;
     }
 
     public String applyCarrierConfigSync(Context context) {
-        LocalSimBridge bridge;
-        synchronized (lock) {
-            ensureInitializedLocked(context);
-            bridge = simBridge;
-        }
+        ensureBridgeInitialized(context);
+        LocalSimBridge bridge = simBridge;
         if (bridge == null) {
             return "LocalSimBridge unavailable";
         }
@@ -544,30 +584,34 @@ public final class DaemonClient {
     }
 
     public void setSensitiveRevealed(Context context, boolean revealed) {
-        synchronized (lock) {
-            ensureInitializedLocked(context);
-            if (prefs != null) {
-                prefs.setSensitiveRevealed(revealed);
-            }
+        ensureBridgeInitialized(context);
+        UserImsPrefs p = prefs;
+        if (p != null) {
+            p.setSensitiveRevealed(revealed);
         }
         dispatchConfigChangedAsync();
     }
 
     public void updateAdvancedConfig(Context context, String epdg, String socks5) {
-        synchronized (lock) {
-            ensureInitializedLocked(context);
-            if (prefs != null) {
-                prefs.setEpdgOverride(epdg);
-                prefs.setSocks5Proxy(socks5);
+        boolean shouldFetchState = false;
+        synchronized (lifecycleLock) {
+            ensureBridgeInitialized(context);
+            UserImsPrefs p = prefs;
+            if (p != null) {
+                p.setEpdgOverride(epdg);
+                p.setSocks5Proxy(socks5);
+            }
+            appendLog("Updated config (epdg=" + (epdg == null || epdg.trim().isEmpty() ? "auto" : epdg.trim())
+                    + ", socks5=" + (socks5 == null || socks5.trim().isEmpty() ? "direct" : socks5.trim()) + ")");
+            if (started) {
+                stopLocked();
+            }
+            if (isEngineEnabled()) {
+                shouldFetchState = startLocked(context != null ? context : appContext);
             }
         }
-        appendLog("Updated config (epdg=" + (epdg == null || epdg.trim().isEmpty() ? "auto" : epdg.trim())
-                + ", socks5=" + (socks5 == null || socks5.trim().isEmpty() ? "direct" : socks5.trim()) + ")");
-        if (isStarted()) {
-            stop();
-        }
-        if (isEngineEnabled()) {
-            start(context != null ? context : appContext);
+        if (shouldFetchState) {
+            fetchState();
         }
         dispatchConfigChangedAsync();
     }
@@ -612,13 +656,13 @@ public final class DaemonClient {
     }
 
     public List<SmsEvent> snapshotPendingEvents() {
-        synchronized (lock) {
+        synchronized (pendingEventsLock) {
             return new ArrayList<>(pendingEvents.values());
         }
     }
 
     public void markEventDelivered(int token) {
-        synchronized (lock) {
+        synchronized (pendingEventsLock) {
             pendingEvents.remove(token);
         }
     }
@@ -627,7 +671,8 @@ public final class DaemonClient {
         try {
             JSONObject obj = new JSONObject(data);
             if ("state".equals(eventType)) {
-                DaemonState st = parseState(obj, isStarted());
+                boolean active = started && !"idle".equals(obj.optString("phase", ""));
+                DaemonState st = parseState(obj, active);
                 recordStateTransitionLog(st);
                 updateState(st);
             } else if ("sms_received".equals(eventType) || "sms_status_report".equals(eventType)) {
@@ -649,7 +694,7 @@ public final class DaemonClient {
                         obj.optString("from", ""),
                         obj.optString("text", ""),
                         ref);
-                synchronized (lock) {
+                synchronized (pendingEventsLock) {
                     if (!pendingEvents.containsKey(token)) {
                         pendingEvents.put(token, evt);
                     }

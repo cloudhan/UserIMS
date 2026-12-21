@@ -31,7 +31,7 @@ public final class UserImsConnectionService extends ConnectionService {
     @Override
     public void onCreate() {
         super.onCreate();
-        daemonClient.start(this);
+        daemonClient.startAsync(this);
         Log.i(TAG, "UserImsConnectionService onCreate()");
     }
 

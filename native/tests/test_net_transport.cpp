@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <iostream>
 #include <string>
@@ -158,6 +159,108 @@ int main() {
         srv_thread.join();
         ::close(udp_srv);
         ::close(tcp_srv);
+    }
+
+    // 6. DoH & SOCKS5 respect short timeouts and immediate abort on stalled peers
+    {
+        const int stall_srv = ::socket(AF_INET, SOCK_STREAM, 0);
+        UIMS_CHECK(stall_srv >= 0);
+        int one = 1;
+        (void)::setsockopt(stall_srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        struct sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        UIMS_CHECK(::bind(stall_srv, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0);
+        UIMS_CHECK(::listen(stall_srv, 8) == 0);
+        socklen_t alen = sizeof(addr);
+        UIMS_CHECK(::getsockname(stall_srv, reinterpret_cast<struct sockaddr*>(&addr), &alen) == 0);
+        const uint16_t stall_port = ntohs(addr.sin_port);
+
+        std::atomic<bool> stop_srv{false};
+        std::vector<int> accepted_fds;
+        std::thread acceptor([&]() {
+            while (!stop_srv.load()) {
+                struct timeval tv{0, 50000};
+                fd_set rfds;
+                FD_ZERO(&rfds);
+                FD_SET(stall_srv, &rfds);
+                if (::select(stall_srv + 1, &rfds, nullptr, nullptr, &tv) > 0) {
+                    const int c = ::accept(stall_srv, nullptr, nullptr);
+                    if (c >= 0) accepted_fds.push_back(c);
+                }
+            }
+            for (int c : accepted_fds) ::close(c);
+        });
+
+        // 6a. DoH abort mid-TLS handshake returns promptly (< 1s despite 10s timeout)
+        {
+            std::atomic<bool> abort_flag{false};
+            std::thread trigger([&]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                abort_flag.store(true);
+            });
+            std::string err;
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto ips = uims::net::ResolveEpdgViaDoh(
+                "dns.example.invalid", "127.0.0.1", "epdg.example.invalid", "",
+                10000, &err, [&]() { return abort_flag.load(); }, stall_port);
+            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            trigger.join();
+            UIMS_CHECK(ips.empty());
+            UIMS_CHECK(elapsed_ms < 1500);
+            UIMS_CHECK(err.find("aborted") != std::string::npos);
+        }
+
+        // 6b. DoH short timeout bounds stalled TLS handshake
+        {
+            std::string err;
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto ips = uims::net::ResolveEpdgViaDoh(
+                "dns.example.invalid", "127.0.0.1", "epdg.example.invalid", "",
+                250, &err, {}, stall_port);
+            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            UIMS_CHECK(ips.empty());
+            UIMS_CHECK(elapsed_ms < 1500);
+        }
+
+        // 6c. SOCKS5 Open abort mid-greeting returns promptly (< 1s despite 10s timeout)
+        {
+            std::atomic<bool> abort_flag{false};
+            std::thread trigger([&]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                abort_flag.store(true);
+            });
+            uims::net::Socks5UdpTransport s5;
+            std::string err;
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool ok = s5.Open(
+                "127.0.0.1", stall_port, "203.0.113.10", 4500, "", "",
+                &err, 10000, [&]() { return abort_flag.load(); });
+            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            trigger.join();
+            UIMS_CHECK(!ok);
+            UIMS_CHECK(elapsed_ms < 1500);
+        }
+
+        // 6d. SOCKS5 Open short timeout bounds stalled proxy
+        {
+            uims::net::Socks5UdpTransport s5;
+            std::string err;
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool ok = s5.Open(
+                "127.0.0.1", stall_port, "203.0.113.10", 4500, "", "", &err, 250);
+            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            UIMS_CHECK(!ok);
+            UIMS_CHECK(elapsed_ms < 1500);
+        }
+
+        stop_srv.store(true);
+        acceptor.join();
+        ::close(stall_srv);
     }
 
     std::cout << "test_net_transport PASSED\n";

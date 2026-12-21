@@ -42,6 +42,8 @@ struct ImsClientConfig {
     UmtsAuthCallback umts_auth_cb;
     // Drives tunnel ESP & lwIP timers for up to |step_ms| milliseconds.
     std::function<void(int step_ms)> pump_io;
+    // Optional cancellation predicate checked during blocking SIP waits.
+    std::function<bool()> should_abort;
 };
 
 struct ImsRegisterResult {
@@ -121,14 +123,18 @@ private:
                                std::string_view raw_request,
                                ParsedSipMessage* out_response,
                                std::string* out_error,
-                               std::function<void(const ParsedSipMessage&)> on_provisional = nullptr);
+                               std::function<void(const ParsedSipMessage&)> on_provisional = nullptr,
+                               int timeout_override_ms = 0,
+                               bool honor_abort = true);
 
     bool SendSipTransactionUdp(uint16_t local_port,
                                uint16_t remote_port,
                                std::string_view raw_request,
                                ParsedSipMessage* out_response,
                                std::string* out_error,
-                               std::function<void(const ParsedSipMessage&)> on_provisional = nullptr);
+                               std::function<void(const ParsedSipMessage&)> on_provisional = nullptr,
+                               int timeout_override_ms = 0,
+                               bool honor_abort = true);
 
     bool SendSipTransaction(uint16_t local_port,
                             uint16_t remote_port,
@@ -136,7 +142,9 @@ private:
                             std::string_view raw_request,
                             ParsedSipMessage* out_response,
                             std::string* out_error,
-                            std::function<void(const ParsedSipMessage&)> on_provisional = nullptr);
+                            std::function<void(const ParsedSipMessage&)> on_provisional = nullptr,
+                            int timeout_override_ms = 0,
+                            bool honor_abort = true);
 
     bool ExecuteRegisterFlow(bool is_refresh,
                              bool is_unregister,

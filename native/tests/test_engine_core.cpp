@@ -4,12 +4,18 @@
 
 #include <nlohmann/json.hpp>
 
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -200,6 +206,55 @@ int main() {
         const auto s2 = nlohmann::json::parse(engine2.GetStateJson());
         UIMS_CHECK(s2["phase"] == "idle");
         UIMS_CHECK(s2["imsi"] == "310240000000001");
+    }
+
+    // Regression test: Stop() aborts an in-flight blackholed IKE handshake promptly
+    // instead of waiting through full retransmit cycles.
+    {
+        const int blackhole_udp = ::socket(AF_INET, SOCK_DGRAM, 0);
+        UIMS_CHECK(blackhole_udp >= 0);
+        struct sockaddr_in baddr{};
+        baddr.sin_family = AF_INET;
+        baddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        UIMS_CHECK(::bind(blackhole_udp, reinterpret_cast<struct sockaddr*>(&baddr), sizeof(baddr)) == 0);
+        socklen_t blen = sizeof(baddr);
+        UIMS_CHECK(::getsockname(blackhole_udp, reinterpret_cast<struct sockaddr*>(&baddr), &blen) == 0);
+        const uint16_t blackhole_port = ntohs(baddr.sin_port);
+
+        auto bh_bridge = std::make_shared<MockHostBridge>();
+        bh_bridge->identity_override = R"({
+            "status": "ok",
+            "subId": 1,
+            "slotId": 1,
+            "simState": "LOADED",
+            "iccid": "8901000000000000001",
+            "imsi": "310240000000001",
+            "mcc": "310",
+            "mnc": "240",
+            "airplaneMode": false
+        })";
+
+        uims::Engine engine3;
+        const std::string cfg = nlohmann::json{
+            {"epdg", "127.0.0.1"},
+            {"ike_port", blackhole_port},
+            {"dataplane", "netstack"},
+        }.dump();
+        UIMS_CHECK(engine3.Start(bh_bridge, cfg).empty());
+        // Wait until supervisor enters ike_connecting.
+        const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < wait_deadline) {
+            const auto st = nlohmann::json::parse(engine3.GetStateJson());
+            if (st.value("phase", "") == "ike_connecting") break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+
+        const auto stop_t0 = std::chrono::steady_clock::now();
+        engine3.Stop();
+        const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - stop_t0).count();
+        UIMS_CHECK(stop_ms < 1500);
+        ::close(blackhole_udp);
     }
 
     std::cout << "test_engine_core PASSED\n";

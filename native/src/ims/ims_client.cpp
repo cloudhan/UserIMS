@@ -451,9 +451,16 @@ bool ImsClient::SendSipTransactionTcp(
     std::string_view raw_request,
     ParsedSipMessage* out_response,
     std::string* out_error,
-    std::function<void(const ParsedSipMessage&)> on_provisional) {
+    std::function<void(const ParsedSipMessage&)> on_provisional,
+    int timeout_override_ms,
+    bool honor_abort) {
     if (!netstack_) {
         if (out_error) *out_error = "netstack is null";
+        return false;
+    }
+    auto is_aborted = [&]() { return honor_abort && cfg_.should_abort && cfg_.should_abort(); };
+    if (is_aborted()) {
+        if (out_error) *out_error = "SIP TCP transaction aborted";
         return false;
     }
 
@@ -534,9 +541,11 @@ bool ImsClient::SendSipTransactionTcp(
         }
     };
 
+    const int eff_timeout_ms = timeout_override_ms > 0 ? timeout_override_ms : cfg_.tx_timeout_ms;
     const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(cfg_.tx_timeout_ms);
-    while (!is_connected() && !is_failed() && std::chrono::steady_clock::now() < deadline) {
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(eff_timeout_ms);
+    while (!is_connected() && !is_failed() && !is_aborted() &&
+           std::chrono::steady_clock::now() < deadline) {
         pump_step();
     }
     if (!is_connected()) {
@@ -545,7 +554,10 @@ bool ImsClient::SendSipTransactionTcp(
             netstack_->CloseTcp(conn_id);
             protected_client_conn_id_ = -1;
         }
-        if (out_error) *out_error = "TCP connect to P-CSCF failed or timed out";
+        if (out_error) {
+            *out_error = is_aborted() ? "TCP connect to P-CSCF aborted"
+                                      : "TCP connect to P-CSCF failed or timed out";
+        }
         return false;
     }
 
@@ -561,7 +573,7 @@ bool ImsClient::SendSipTransactionTcp(
     }
 
     bool got_final = false;
-    while (!got_final && std::chrono::steady_clock::now() < deadline) {
+    while (!got_final && !is_aborted() && std::chrono::steady_clock::now() < deadline) {
         std::string raw_msg;
         while (TryExtractSipMessage(rx_buf, &raw_msg)) {
             const auto decoded = DecodeSipMessageFull(raw_msg);
@@ -597,7 +609,9 @@ bool ImsClient::SendSipTransactionTcp(
     }
 
     if (!got_final) {
-        if (out_error) *out_error = "SIP TCP response timed out";
+        if (out_error) {
+            *out_error = is_aborted() ? "SIP TCP response aborted" : "SIP TCP response timed out";
+        }
         return false;
     }
     return true;
@@ -609,9 +623,16 @@ bool ImsClient::SendSipTransactionUdp(
     std::string_view raw_request,
     ParsedSipMessage* out_response,
     std::string* out_error,
-    std::function<void(const ParsedSipMessage&)> on_provisional) {
+    std::function<void(const ParsedSipMessage&)> on_provisional,
+    int timeout_override_ms,
+    bool honor_abort) {
     if (!netstack_) {
         if (out_error) *out_error = "netstack is null";
+        return false;
+    }
+    auto is_aborted = [&]() { return honor_abort && cfg_.should_abort && cfg_.should_abort(); };
+    if (is_aborted()) {
+        if (out_error) *out_error = "SIP UDP transaction aborted";
         return false;
     }
     std::vector<std::string> rx_dgrams;
@@ -634,9 +655,10 @@ bool ImsClient::SendSipTransactionUdp(
     }
 
     bool got_final = false;
+    const int eff_timeout_ms = timeout_override_ms > 0 ? timeout_override_ms : cfg_.tx_timeout_ms;
     const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(cfg_.tx_timeout_ms);
-    while (!got_final && std::chrono::steady_clock::now() < deadline) {
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(eff_timeout_ms);
+    while (!got_final && !is_aborted() && std::chrono::steady_clock::now() < deadline) {
         while (!rx_dgrams.empty()) {
             const std::string raw = std::move(rx_dgrams.front());
             rx_dgrams.erase(rx_dgrams.begin());
@@ -661,7 +683,9 @@ bool ImsClient::SendSipTransactionUdp(
     netstack_->CloseUdp(sock);
 
     if (!got_final) {
-        if (out_error) *out_error = "SIP UDP response timed out";
+        if (out_error) {
+            *out_error = is_aborted() ? "SIP UDP response aborted" : "SIP UDP response timed out";
+        }
         return false;
     }
     return true;
@@ -674,14 +698,17 @@ bool ImsClient::SendSipTransaction(
     std::string_view raw_request,
     ParsedSipMessage* out_response,
     std::string* out_error,
-    std::function<void(const ParsedSipMessage&)> on_provisional) {
+    std::function<void(const ParsedSipMessage&)> on_provisional,
+    int timeout_override_ms,
+    bool honor_abort) {
     if (cfg_.use_tcp) {
         return SendSipTransactionTcp(local_port, remote_port, reuse_protected_conn,
                                      raw_request, out_response, out_error,
-                                     std::move(on_provisional));
+                                     std::move(on_provisional), timeout_override_ms, honor_abort);
     }
     return SendSipTransactionUdp(local_port, remote_port, raw_request, out_response,
-                                 out_error, std::move(on_provisional));
+                                 out_error, std::move(on_provisional), timeout_override_ms,
+                                 honor_abort);
 }
 
 bool ImsClient::SendProtectedRequest(
@@ -891,7 +918,14 @@ bool ImsClient::ExecuteRegisterFlow(bool is_refresh,
     int resync_count = 0;
     uint32_t current_expires = target_expires;
 
+    const int step_timeout_ms = is_unregister ? std::min(cfg_.tx_timeout_ms, 1500) : 0;
+    const bool honor_abort = !is_unregister;
+
     for (int step = 0; step < 6; ++step) {
+        if (honor_abort && cfg_.should_abort && cfg_.should_abort()) {
+            if (out_error) *out_error = "IMS REGISTER aborted";
+            return false;
+        }
         const uint32_t cseq = next_cseq_++;
         const std::string branch = "z9hG4bK" + RandomTokenHex(8);
         const uint16_t src_port = send_protected ? ue_client_port_ : 0U;
@@ -915,7 +949,8 @@ bool ImsClient::ExecuteRegisterFlow(bool is_refresh,
             send_protected ? security_verify_hdr_ : "");
 
         ParsedSipMessage resp{};
-        if (!SendSipTransaction(src_port, dst_port, send_protected, req_str, &resp, out_error)) {
+        if (!SendSipTransaction(src_port, dst_port, send_protected, req_str, &resp, out_error,
+                                nullptr, step_timeout_ms, honor_abort)) {
             return false;
         }
 

@@ -20,6 +20,8 @@ class TransportEspTable;
 namespace uims::net {
 
 // ---- ePDG DNS & DoH-ECS ----
+using AbortCheck = std::function<bool()>;
+
 bool IsValidPublicEpdgIp(std::string_view ip);
 std::string Alternate3gppHostname(std::string_view host);
 std::vector<std::string> ParseDohJsonResponse(std::string_view json_body,
@@ -30,11 +32,14 @@ std::vector<std::string> ResolveEpdgViaDoh(std::string_view endpoint_host,
                                            std::string_view query_host,
                                            std::string_view ecs_subnet,
                                            int timeout_ms,
-                                           std::string* out_error = nullptr);
+                                           std::string* out_error = nullptr,
+                                           AbortCheck should_abort = {},
+                                           uint16_t endpoint_port = 443);
 
 std::vector<std::string> ResolveEpdg(std::string_view host,
                                      std::string_view ecs_subnet = "",
-                                     std::string* out_error = nullptr);
+                                     std::string* out_error = nullptr,
+                                     AbortCheck should_abort = {});
 
 // ---- Direct UDP :4500 Transport ----
 class DirectUdpTransport final : public ike::IkeDatagramTransport {
@@ -79,7 +84,9 @@ public:
               uint16_t target_port,
               std::string_view username = "",
               std::string_view password = "",
-              std::string* out_error = nullptr);
+              std::string* out_error = nullptr,
+              int timeout_ms = 5000,
+              AbortCheck should_abort = {});
     void Close();
 
     bool Send(std::span<const uint8_t> datagram, std::string* out_error) override;
